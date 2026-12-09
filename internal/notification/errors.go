@@ -12,4 +12,5 @@ var (
 	ErrInvalidArgument     = errors.New("invalid argument")
 	ErrTemplateNotFound    = errors.New("template not found")
 	ErrEndpointNotFound    = errors.New("endpoint not found")
+	ErrEndpointLimit       = errors.New("endpoint limit")
 )

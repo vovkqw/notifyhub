@@ -25,7 +25,8 @@ type Server struct {
 }
 
 type serverOptions struct {
-	notificationService *notification.Service
+	notificationService    *notification.Service
+	webhookEndpointService *notification.WebhookEndpointService
 }
 
 // ServerOption настраивает сервисы, которые регистрирует NewServer.
@@ -35,6 +36,13 @@ type ServerOption func(*serverOptions)
 func WithNotificationService(svc *notification.Service) ServerOption {
 	return func(options *serverOptions) {
 		options.notificationService = svc
+	}
+}
+
+// WithWebhookEndpointService регистрирует обработчик сервиса webhook endpoint'ов.
+func WithWebhookEndpointService(svc *notification.WebhookEndpointService) ServerOption {
+	return func(options *serverOptions) {
+		options.webhookEndpointService = svc
 	}
 }
 
@@ -83,7 +91,14 @@ func NewServer(cfg config.Config, logger *slog.Logger, opts ...ServerOption) (*S
 		notificationServer = newNotificationHandler(options.notificationService)
 	}
 	notifyv1.RegisterNotificationServiceServer(grpcServer, notificationServer)
-	notifyv1.RegisterWebhookEndpointServiceServer(grpcServer, notifyv1.UnimplementedWebhookEndpointServiceServer{})
+
+	webhookEndpointServer := notifyv1.WebhookEndpointServiceServer(
+		notifyv1.UnimplementedWebhookEndpointServiceServer{},
+	)
+	if options.webhookEndpointService != nil {
+		webhookEndpointServer = newWebhookEndpointHandler(options.webhookEndpointService)
+	}
+	notifyv1.RegisterWebhookEndpointServiceServer(grpcServer, webhookEndpointServer)
 
 	if cfg.AppEnv == "dev" && cfg.GRPCReflection {
 		reflection.Register(grpcServer)

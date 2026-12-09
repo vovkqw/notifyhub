@@ -25,24 +25,32 @@ func (q *Queries) CountWebhookEndpoints(ctx context.Context) (int64, error) {
 
 const createWebhookEndpoint = `-- name: CreateWebhookEndpoint :one
 INSERT INTO webhook_endpoints (
+    id,
     url,
     secret_nonce,
     secret_ciphertext
 ) VALUES (
-    $1,
+    COALESCE($1::uuid, gen_random_uuid()),
     $2,
-    $3
+    $3,
+    $4
 ) RETURNING id, url, secret_nonce, secret_ciphertext, enabled, created_at, updated_at
 `
 
 type CreateWebhookEndpointParams struct {
-	Url              string `json:"url"`
-	SecretNonce      []byte `json:"secret_nonce"`
-	SecretCiphertext []byte `json:"secret_ciphertext"`
+	ID               pgtype.UUID `json:"id"`
+	Url              string      `json:"url"`
+	SecretNonce      []byte      `json:"secret_nonce"`
+	SecretCiphertext []byte      `json:"secret_ciphertext"`
 }
 
 func (q *Queries) CreateWebhookEndpoint(ctx context.Context, arg CreateWebhookEndpointParams) (WebhookEndpoint, error) {
-	row := q.db.QueryRow(ctx, createWebhookEndpoint, arg.Url, arg.SecretNonce, arg.SecretCiphertext)
+	row := q.db.QueryRow(ctx, createWebhookEndpoint,
+		arg.ID,
+		arg.Url,
+		arg.SecretNonce,
+		arg.SecretCiphertext,
+	)
 	var i WebhookEndpoint
 	err := row.Scan(
 		&i.ID,
@@ -59,7 +67,7 @@ func (q *Queries) CreateWebhookEndpoint(ctx context.Context, arg CreateWebhookEn
 const disableWebhookEndpoint = `-- name: DisableWebhookEndpoint :one
 UPDATE webhook_endpoints
 SET enabled = false,
-    updated_at = now()
+    updated_at = CASE WHEN enabled THEN now() ELSE updated_at END
 WHERE id = $1
 RETURNING id, url, secret_nonce, secret_ciphertext, enabled, created_at, updated_at
 `
@@ -132,4 +140,13 @@ func (q *Queries) ListWebhookEndpoints(ctx context.Context) ([]WebhookEndpoint, 
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockWebhookEndpointsLimit = `-- name: LockWebhookEndpointsLimit :exec
+SELECT pg_advisory_xact_lock(hashtextextended('webhook_endpoints_limit', 0))
+`
+
+func (q *Queries) LockWebhookEndpointsLimit(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, lockWebhookEndpointsLimit)
+	return err
 }

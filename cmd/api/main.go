@@ -22,6 +22,7 @@ import (
 	"github.com/vovkqw/notifyhub/internal/config"
 	"github.com/vovkqw/notifyhub/internal/notification"
 	"github.com/vovkqw/notifyhub/internal/observability"
+	"github.com/vovkqw/notifyhub/internal/storage/postgres"
 	"github.com/vovkqw/notifyhub/internal/store"
 	"github.com/vovkqw/notifyhub/internal/version"
 )
@@ -58,7 +59,22 @@ func run() error {
 	notificationStore := store.NewStore(pool)
 	notificationService := notification.NewService(notificationStore)
 
-	apiSrv, err := api.NewServer(cfg, logger, api.WithNotificationService(notificationService))
+	webhookEndpointRepository := postgres.NewWebhookEndpointRepository(notificationStore)
+	webhookEndpointService, err := notification.NewWebhookEndpointService(
+		webhookEndpointRepository,
+		cfg.WebhookSecretKey,
+	)
+	if err != nil {
+		_ = lis.Close()
+		return fmt.Errorf("create webhook endpoint service: %w", err)
+	}
+
+	apiSrv, err := api.NewServer(
+		cfg,
+		logger,
+		api.WithNotificationService(notificationService),
+		api.WithWebhookEndpointService(webhookEndpointService),
+	)
 	if err != nil {
 		_ = lis.Close()
 		return fmt.Errorf("create api server: %w", err)

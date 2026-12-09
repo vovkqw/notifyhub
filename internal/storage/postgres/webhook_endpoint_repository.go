@@ -20,18 +20,49 @@ func NewWebhookEndpointRepository(s *store.Store) *WebhookEndpointRepository {
 	return &WebhookEndpointRepository{store: s}
 }
 
-// Create вставляет endpoint и возвращает сохранённую строку.
-func (r *WebhookEndpointRepository) Create(ctx context.Context, url string, nonce, ciphertext []byte) (notification.WebhookEndpoint, error) {
-	row, err := r.store.Queries().CreateWebhookEndpoint(ctx, store.CreateWebhookEndpointParams{
-		Url:              url,
-		SecretNonce:      nonce,
-		SecretCiphertext: ciphertext,
-	})
-	if err != nil {
-		return notification.WebhookEndpoint{}, fmt.Errorf("create webhook endpoint: %w", mapError(err))
+// Create вставляет endpoint в пределах лимита и возвращает сохранённую строку.
+func (r *WebhookEndpointRepository) Create(
+	ctx context.Context,
+	endpoint notification.WebhookEndpoint,
+	nonce, ciphertext []byte,
+	limit int,
+) (notification.WebhookEndpoint, error) {
+	if endpoint.ID == uuid.Nil {
+		return notification.WebhookEndpoint{}, fmt.Errorf("create webhook endpoint: %w: endpoint ID is required", notification.ErrInvalidArgument)
 	}
 
-	return webhookEndpointFromStore(row), nil
+	var created store.WebhookEndpoint
+
+	err := r.store.WithTx(ctx, func(q *store.Queries) error {
+		if err := q.LockWebhookEndpointsLimit(ctx); err != nil {
+			return fmt.Errorf("lock webhook endpoints limit: %w", mapError(err))
+		}
+
+		count, err := q.CountWebhookEndpoints(ctx)
+		if err != nil {
+			return fmt.Errorf("count webhook endpoints: %w", mapError(err))
+		}
+		if count >= int64(limit) {
+			return fmt.Errorf("%w: count %d, limit %d", notification.ErrEndpointLimit, count, limit)
+		}
+
+		created, err = q.CreateWebhookEndpoint(ctx, store.CreateWebhookEndpointParams{
+			ID:               toPgUUID(endpoint.ID),
+			Url:              endpoint.URL,
+			SecretNonce:      nonce,
+			SecretCiphertext: ciphertext,
+		})
+		if err != nil {
+			return fmt.Errorf("insert webhook endpoint: %w", mapError(err))
+		}
+
+		return nil
+	})
+	if err != nil {
+		return notification.WebhookEndpoint{}, fmt.Errorf("create webhook endpoint: %w", err)
+	}
+
+	return webhookEndpointFromStore(created), nil
 }
 
 // Get возвращает webhook endpoint по ID.

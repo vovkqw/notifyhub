@@ -10,7 +10,7 @@ REST gateway передаёт запросы в gRPC. Ошибки REST возв
 
 `/readyz` проверяет только PostgreSQL запросом `SELECT 1` с таймаутом 500 мс и возвращает `503`, если база недоступна; RabbitMQ не проверяется. `/metrics` не смонтирован на публичном порту `:8081` и доступен только на `:9191`.
 
-`POST /v1/notifications` реализован: создаёт email- или webhook-уведомление и возвращает `202 Accepted` с идентификатором. `GET /v1/notifications/{id}` возвращает уведомление и историю попыток по возрастанию `attempt_no`, `GET /v1/notifications` - страницу списка с фильтрами по статусу и каналу, `POST /v1/notifications/{id}/cancel` отменяет уведомление, которое ещё не доставлено. Методы управления webhook-endpoint'ами (`CreateWebhookEndpoint`, `ListWebhookEndpoints`, `DisableWebhookEndpoint`) возвращают `Unimplemented`.
+`POST /v1/notifications` реализован: создаёт email- или webhook-уведомление и возвращает `202 Accepted` с идентификатором. `GET /v1/notifications/{id}` возвращает уведомление и историю попыток по возрастанию `attempt_no`, `GET /v1/notifications` - страницу списка с фильтрами по статусу и каналу, `POST /v1/notifications/{id}/cancel` отменяет уведомление, которое ещё не доставлено. Методы управления webhook-endpoint'ами реализованы: `POST /v1/webhook-endpoints` создаёт endpoint и один раз возвращает секрет, `GET /v1/webhook-endpoints` возвращает список без секретов, `POST /v1/webhook-endpoints/{id}/disable` выключает endpoint.
 
 При `APP_ENV=dev` и `GRPC_REFLECTION=true` на gRPC-сервере включён reflection.
 
@@ -116,6 +116,33 @@ curl -i -X POST http://localhost:8081/v1/notifications/<id>/cancel \
 ```
 
 Успешная отмена возвращает `200` с обновлённым `notification`. Для несуществующего `id` возвращается `404`, для уведомления в терминальном статусе - `412` с `reason: INVALID_STATE`, для некорректного `id`, `page_token` или `page_size` - `400` с `reason: INVALID_ARGUMENT`.
+
+## Webhook-endpoint'ы
+
+`POST /v1/webhook-endpoints` принимает URL и возвращает `201 Created` с объектом `endpoint` и полем `secret`. Секрет подписи возвращается только в этом ответе, повторно получить его нельзя. URL должен использовать схему `http` или `https`, содержать ASCII-хост без userinfo и иметь длину от 8 до 2048 символов:
+
+```sh
+curl -i -X POST http://localhost:8081/v1/webhook-endpoints \
+  -H 'Content-Type: application/json' \
+  -H 'X-API-Key: dev-api-key-change-me-123456' \
+  -d '{"url": "https://example.com/hooks/notify"}'
+```
+
+`GET /v1/webhook-endpoints` возвращает все endpoint'ы без секретов:
+
+```sh
+curl -i http://localhost:8081/v1/webhook-endpoints \
+  -H 'X-API-Key: dev-api-key-change-me-123456'
+```
+
+`POST /v1/webhook-endpoints/{id}/disable` идемпотентно выключает endpoint и возвращает `200` с обновлённым объектом:
+
+```sh
+curl -i -X POST http://localhost:8081/v1/webhook-endpoints/<id>/disable \
+  -H 'X-API-Key: dev-api-key-change-me-123456'
+```
+
+Некорректный URL возвращает `400` с `reason: INVALID_ARGUMENT`. После 100 endpoint'ов создание возвращает `429` с `reason: ENDPOINT_LIMIT`. Для несуществующего `id` при выключении возвращается `404`.
 
 ## Проверка gRPC
 

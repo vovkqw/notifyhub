@@ -29,6 +29,7 @@ type Querier interface {
 	ListNotifications(ctx context.Context, arg ListNotificationsParams) ([]Notification, error)
 	ListWebhookEndpoints(ctx context.Context) ([]WebhookEndpoint, error)
 	LockDueOutbox(ctx context.Context, batchSize int32) ([]Outbox, error)
+	LockWebhookEndpointsLimit(ctx context.Context) error
 	MarkOutboxFailed(ctx context.Context, arg MarkOutboxFailedParams) (int64, error)
 	MarkOutboxPublished(ctx context.Context, id int64) (int64, error)
 	UpdateNotificationResult(ctx context.Context, arg UpdateNotificationResultParams) (int64, error)
