@@ -24,29 +24,29 @@
 
 ## ADR-3. Transactional outbox
 
-**Контекст.** API не должен писать в PostgreSQL и RabbitMQ по отдельности: одно из двух может не сохраниться.
+**Контекст.** API и worker не должны писать в PostgreSQL и RabbitMQ по отдельности: расхождение возможно не только на create, но и на retry/DLQ.
 
-**Решение.** `notifications`, `idempotency_keys` и `outbox` пишутся одной транзакцией PostgreSQL. API не публикует в RabbitMQ. Relay читает outbox и публикует с confirm.
+**Решение.** Outbox — единственный путь в брокер. API пишет `notifications`, `idempotency_keys` и `outbox(delivery)` одной транзакцией. Worker пишет attempt, статус и `outbox(retry|dlq)` одной транзакцией. Relay читает все события и публикует с confirm; ни API, ни worker не публикуют напрямую.
 
-**Альтернативы.** Dual-write; CDC/Debezium.
+**Альтернативы.** Dual-write; компенсационная джоба; CDC/Debezium.
 
-**Последствия.** Принятие атомарно; публикация at-least-once; нужны claim/lease, backoff, janitor и дедупликация на worker.
+**Последствия.** `outbox.id` — ключ события; `outbox.message_id` — delivery ID, повторяется в retry/DLQ и не имеет unique. Ack — после commit. Нужны claim/lease, backoff, janitor и дедупликация на worker.
 
 ## ADR-4. TTL retry вместо плагина и nack
 
 **Контекст.** Retry не должен крутиться горячим циклом и не должен требовать отдельного брокера или плагина.
 
-**Решение.** Quorum-очереди с `x-message-ttl` и DLX обратно в delivery. Задержки 5s / 30s / 2m / 10m. `nack(requeue=true)` для retry не используется.
+**Решение.** Quorum-очереди с `x-message-ttl` и DLX обратно в delivery. Задержки 5s / 30s / 2m / 10m. Worker пишет `outbox(retry)` в транзакции, relay публикует событие в нужную TTL-очередь. `nack(requeue=true)` для retry не используется.
 
 **Альтернативы.** `rabbitmq_delayed_message_exchange`; `nack(requeue=true)`; планировщик в PostgreSQL.
 
-**Последствия.** Одна очередь на канал и задержку; набор задержек должен совпадать у всех сервисов; TTL и DLQ проверяются интеграционно.
+**Последствия.** Одна очередь на канал и задержку; набор задержек должен совпадать у всех сервисов; retry-событие переживает падение worker; TTL и DLQ проверяются интеграционно.
 
 ## ADR-5. At-least-once и delivery ID
 
 **Контекст.** Внешний SMTP или HTTP не даёт exactly-once: падение после отправки до commit неизбежно оставляет окно дубля.
 
-**Решение.** Гарантия at-least-once. `message_id` из outbox — delivery ID; он стабилен через retry. Email `Message-ID` и `X-NotifyHub-Delivery` используют его. Replay создаёт новый ID осознанно. Получатель дедуплицирует по delivery ID.
+**Решение.** Гарантия at-least-once. `message_id` из outbox — delivery ID; он стабилен через retry и повторяется в outbox-событиях `retry`/`dlq`. Email `Message-ID` и `X-NotifyHub-Delivery` используют его. Replay создаёт новый ID осознанно. Получатель дедуплицирует по delivery ID.
 
 **Альтернативы.** Обещать exactly-once; хранить подтверждение провайдера — не решает окно полностью.
 

@@ -204,6 +204,7 @@ sequenceDiagram
   participant W as worker
   participant DB as PostgreSQL
   participant P as provider
+  participant R as outbox relay
   MQ->>W: delivery
   W->>DB: advisory lock + load
   W->>P: SMTP / HTTP
@@ -211,12 +212,14 @@ sequenceDiagram
     W->>DB: attempt + delivered
     W->>MQ: ack
   else transient
-    W->>DB: attempt + retrying
-    W->>MQ: retry publish + ack
+    W->>DB: attempt + retrying + outbox(retry)
+    W->>MQ: ack
   else permanent / exhausted
-    W->>DB: attempt + failed/dead
-    W->>MQ: DLQ publish + ack
+    W->>DB: attempt + failed/dead + outbox(dlq)
+    W->>MQ: ack
   end
+  R->>DB: claim outbox
+  R->>MQ: publish retry / DLQ
 ```
 
 ### Структура
@@ -258,8 +261,8 @@ docs/                  SPEC, DECISIONS, RUNBOOK
 ### Потоки
 
 1. **Создание.** Клиент → API → валидация и хеш → одна транзакция PostgreSQL: `notifications` + `idempotency_keys` + `outbox` с `trace_parent` → commit → `202`.
-2. **Публикация.** Relay забирает due-строки через `FOR UPDATE SKIP LOCKED`, публикует persistent+mandatory сообщение с publisher confirm, ставит `published_at` и переводит `scheduled → pending`. Ошибка → attempts, backoff, повтор.
-3. **Доставка.** Worker берёт сообщение, держит advisory lock по notification ID, проверяет терминальный статус, вызывает SMTP/HTTP, пишет attempt и статус одной транзакцией, делает ack после commit. Transient → TTL retry; permanent → DLQ/`failed`; пятая неудача → DLQ/`dead`.
+2. **Публикация.** Relay забирает due-строки через `FOR UPDATE SKIP LOCKED`, выбирает exchange по `event_type` (`delivery`, `retry`, `dlq`), публикует persistent+mandatory сообщение с publisher confirm, ставит `published_at`. Для `delivery` переводит `scheduled → pending`. Ошибка → attempts, backoff, повтор.
+3. **Доставка.** Worker берёт сообщение, держит advisory lock по notification ID, проверяет терминальный статус, вызывает SMTP/HTTP, пишет attempt, статус и outbox-событие `retry`/`dlq` одной транзакцией, делает ack после commit. Relay публикует retry/DLQ. Transient → TTL retry; permanent → DLQ/`failed`; пятая неудача → DLQ/`dead`.
 4. **Наблюдение и replay.** `GetNotification`/`ListNotifications` отдают статус и попытки. `cmd/replay` читает DLQ, проверяет статус `failed`/`dead`, сбрасывает в `pending`, создаёт новую outbox-строку и audit, затем ack.
 
 ## 9. Отказы
@@ -270,10 +273,14 @@ docs/                  SPEC, DECISIONS, RUNBOOK
 | Создание | API упал после commit до ответа | Клиент повторяет запрос; idempotency возвращает тот же ID | Тот же notification, без новых строк |
 | Публикация | RabbitMQ недоступен | Outbox-строки остаются неопубликованными, attempts и backoff растут; relay переподключается | `202` уже отдан; растёт outbox lag |
 | Публикация | Relay упал после publish до `published_at` | После reclaim сообщение публикуется повторно; worker проверяет статус и advisory lock | Дубль в очереди; доставка дедуплицируется по статусу, crash-window остаётся |
-| Доставка | Провайдер вернул timeout или 5xx | Attempt + `retrying` + retry publish; исходное сообщение ack | Статус `retrying`, retry-очередь |
-| Доставка | Permanent error или пятая неудача | Attempt + `failed`/`dead` + DLQ publish; исходное сообщение ack | Статус `failed`/`dead`, сообщение в DLQ |
+| Доставка | Провайдер вернул timeout или 5xx | Attempt + `retrying` + outbox(`retry`) в одной транзакции; исходное сообщение ack; relay публикует retry | Статус `retrying`, retry-очередь |
+| Доставка | Permanent error или пятая неудача | Attempt + `failed`/`dead` + outbox(`dlq`) в одной транзакции; исходное сообщение ack; relay публикует DLQ | Статус `failed`/`dead`, сообщение в DLQ |
 | Доставка | Worker упал после отправки до commit | Сообщение redelivered; статус ещё `pending`/`retrying`; возможен повторный вызов | Дубль с тем же delivery ID; нужен дедуп получателя |
+| Доставка | Worker упал после commit до ack | Outbox-событие `retry`/`dlq` уже сохранено; исходное сообщение вернётся; relay опубликует событие | Статус и событие в БД; повторный вызов возможен |
 | Доставка | PostgreSQL недоступен после ответа провайдера | Attempt и статус не сохранены; unacked вернётся; worker перезапускается с backoff | Возможен повторный вызов; статус не подтверждён |
+| Публикация | Relay недоступен после commit retry/DLQ | Outbox-событие ждёт; статус уже `retrying`/`failed`/`dead`; relay опубликует после восстановления | Outbox lag; retry/DLQ появится позже |
+| Публикация | Relay упал после publish retry/DLQ до `published_at` | После reclaim событие публикуется повторно; consumer проверяет attempt/status | Возможен дубль retry/DLQ; доставка дедуплицируется |
+| Публикация | DLQ заполнена (`reject-publish`) | Relay получает nack; событие остаётся в outbox с backoff; статус `dead`, но replay ждёт | DLQ не принимает, outbox lag и алерт |
 | Replay | PostgreSQL недоступен | DLQ-сообщение не ack, остаётся в очереди; повтор после восстановления | DLQ не теряется |
 | Replay | Replay упал после commit до ack | DLQ-сообщение вернётся; статус уже `pending`, повторный replay его пропустит | Одна новая outbox-строка, без дубля |
 
@@ -283,24 +290,27 @@ docs/                  SPEC, DECISIONS, RUNBOOK
 |---|---|
 | `notifications` | Уведомление, канал, target, payload, статус, `scheduled_at`, `attempts` |
 | `notification_attempts` | История попыток: `attempt_no`, outcome, provider status, duration |
-| `outbox` | Строки для публикации: `message_id`, payload, `available_at`, `published_at`, claim |
+| `outbox` | События публикации: `id` (ключ), `message_id` (delivery ID), `event_type` (`delivery`/`retry`/`dlq`), payload, `available_at`, `published_at`, claim |
 | `idempotency_keys` | Ключ, хеш запроса, notification ID, TTL |
 | `webhook_endpoints` | URL, зашифрованный секрет, `enabled` |
 | `templates` | Email-шаблоны: slug, subject, body |
 | `replay_audit` | Кто и когда вернул уведомление в работу, old/new `message_id` |
 
-| Exchange | Очередь | Назначение |
-|---|---|---|
-| `notify.delivery` | `notify.delivery.<channel>` | Основная доставка, quorum, DLX, delivery limit |
-| `notify.retry` | `notify.retry.<channel>.<delay>` | TTL retry, DLX обратно в delivery |
-| `notify.dlx` | `notify.dlq.<channel>` | DLQ на канал, quorum |
+| Exchange | Очередь | `event_type` | Routing key |
+|---|---|---|---|
+| `notify.delivery` | `notify.delivery.<channel>` | `delivery` | `<channel>` |
+| `notify.retry` | `notify.retry.<channel>.<delay>` | `retry` | `retry.<channel>.<delay>` |
+| `notify.dlx` | `notify.dlq.<channel>` | `dlq` | `<channel>` |
 
-Сообщение: JSON `{v, message_id, notification_id, channel, attempt}` и headers `x-message-id`, `x-notification-id`, `x-channel`, `x-attempt`, `traceparent`, `x-last-error`. Публикация persistent, mandatory, с confirm. Ack ручной.
+`outbox.id` — ключ события; `outbox.message_id` — delivery ID, повторяется в событиях retry/DLQ и не имеет unique. API генерирует `message_id` до INSERT и кладёт его в payload; retry/DLQ переиспользуют его. Relay выбирает exchange по `event_type`.
+
+Сообщение: JSON `{v, message_id, notification_id, channel, attempt, delay}` и headers `x-message-id`, `x-notification-id`, `x-channel`, `x-attempt`, `traceparent`, `x-last-error`. Публикация persistent, mandatory, с confirm. Ack ручной.
 
 ## 11. Гарантии и лимиты
 
 - Доставка at-least-once. Exactly-once внешнему провайдеру не обещается.
 - `message_id` — delivery ID: стабилен через retry; email `Message-ID` и `X-NotifyHub-Delivery` используют его. Replay создаёт новый ID осознанно.
+- Retry и DLQ планируются через outbox: attempt, статус и событие пишутся одной транзакцией; ack — после commit; публикует relay.
 - Create идемпотентен 24 часа: тот же ключ и тело → тот же notification; другой хеш → `409`.
 - 5 попыток: initial + 4 retry; задержки 5s / 30s / 2m / 10m, настраиваются.
 - Webhook: HMAC-SHA256 над `timestamp.body`, timestamp ±5 минут, до 3 редиректов, ответ ≤ 64 КБ, таймаут 10s.
@@ -375,7 +385,7 @@ docs/                  SPEC, DECISIONS, RUNBOOK
 - [ ] **UC-5** — `GET /v1/notifications?page_size=10` на 25 строках → 10/10/5 без дублей; битый `page_token` → `400`.
 - [ ] **UC-6** — отмена `pending`/`scheduled` → `canceled`; провайдер не вызывается; повторная отмена → `200`.
 - [ ] **UC-6** — отмена `delivered`/`failed`/`dead` → `412 INVALID_STATE`; несуществующий ID → `404`.
-- [ ] **UC-7** — receiver отвечает `500` → retry-очередь и `retrying`; после 5 неудач → `dead` и сообщение в DLQ.
+- [ ] **UC-7** — receiver отвечает `500` → `retrying`, retry-событие в outbox; после рестарта worker relay публикует его в TTL-очередь; после 5 неудач → `dead` и DLQ.
 - [ ] **UC-7** — `cmd/replay --dry-run` не меняет БД и не теряет DLQ-сообщение; без `--limit` не запускается.
 - [ ] **UC-7** — replay `dead` → `pending`, новая outbox-строка, `replay_audit` с old/new `message_id`; доставка проходит.
 - [ ] **UC-8** — 101-й endpoint → `429`; disable идемпотентен; старые уведомления получают понятную ошибку, не `404`.
