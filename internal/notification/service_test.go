@@ -2,7 +2,9 @@ package notification
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
@@ -377,4 +379,134 @@ func ptrTime(value time.Time) *time.Time {
 
 func ptrString(value string) *string {
 	return &value
+}
+
+func TestCursorRoundTrip(t *testing.T) {
+	zone := time.FixedZone("UTC+3", 3*60*60)
+	createdAt := time.Date(2026, 12, 9, 15, 30, 45, 123456789, zone)
+	id := uuid.MustParse("4bf92f35-77b3-4da6-a3ce-929d0e0e4736")
+
+	token := encodeCursor(Notification{ID: id, CreatedAt: createdAt})
+	if strings.Contains(token, "=") {
+		t.Fatalf("cursor %q contains base64 padding", token)
+	}
+
+	decodedAt, decodedID, err := decodeCursor(token)
+	if err != nil {
+		t.Fatalf("decodeCursor() error = %v", err)
+	}
+	if !decodedAt.Equal(createdAt) {
+		t.Errorf("decoded created_at = %s, want %s", decodedAt, createdAt)
+	}
+	if decodedID != id {
+		t.Errorf("decoded id = %s, want %s", decodedID, id)
+	}
+
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		t.Fatalf("decode raw cursor: %v", err)
+	}
+	want := createdAt.UTC().Format(time.RFC3339Nano) + "|" + id.String()
+	if string(raw) != want {
+		t.Errorf("raw cursor = %q, want %q", raw, want)
+	}
+}
+
+func TestDecodeCursorRejectsInvalidTokens(t *testing.T) {
+	validTime := "2026-12-09T12:30:45.123456789Z"
+	validID := uuid.NewString()
+	encodeRaw := func(value string) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(value))
+	}
+	validToken := encodeRaw(validTime + "|" + validID)
+
+	tests := []struct {
+		name  string
+		token string
+	}{
+		{name: "empty", token: ""},
+		{name: "bad base64", token: "%%%not-base64%%%"},
+		{name: "padded base64", token: validToken + "="},
+		{name: "missing separator", token: encodeRaw(validTime)},
+		{name: "bad time", token: encodeRaw("not-a-time|" + validID)},
+		{name: "bad uuid", token: encodeRaw(validTime + "|not-a-uuid")},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := decodeCursor(tc.token); !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("decodeCursor() error = %v, want ErrInvalidArgument", err)
+			}
+		})
+	}
+}
+
+func TestNormalizePageSize(t *testing.T) {
+	tests := []struct {
+		name     string
+		pageSize int
+		want     int
+		wantErr  bool
+	}{
+		{name: "default", pageSize: 0, want: 20},
+		{name: "minimum", pageSize: 1, want: 1},
+		{name: "maximum", pageSize: 100, want: 100},
+		{name: "above maximum", pageSize: 101, wantErr: true},
+		{name: "negative", pageSize: -1, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := normalizePageSize(tc.pageSize)
+			if tc.wantErr {
+				if !errors.Is(err, ErrInvalidArgument) {
+					t.Fatalf("normalizePageSize(%d) error = %v, want ErrInvalidArgument", tc.pageSize, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("normalizePageSize(%d) error = %v", tc.pageSize, err)
+			}
+			if got != tc.want {
+				t.Errorf("normalizePageSize(%d) = %d, want %d", tc.pageSize, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestListRejectsInvalidArgumentsWithoutStore(t *testing.T) {
+	ctx := context.Background()
+	service := &Service{}
+
+	unknownStatus := Status("unknown")
+	unknownChannel := Channel("carrier-pigeon")
+	validStatus := StatusPending
+	validChannel := ChannelEmail
+
+	tests := []struct {
+		name   string
+		filter ListFilter
+	}{
+		{name: "negative page size", filter: ListFilter{PageSize: -1}},
+		{name: "page size above maximum", filter: ListFilter{PageSize: 101}},
+		{name: "unknown status", filter: ListFilter{Status: &unknownStatus}},
+		{name: "unknown channel", filter: ListFilter{Channel: &unknownChannel}},
+		{
+			name: "bad page token",
+			filter: ListFilter{
+				Status:    &validStatus,
+				Channel:   &validChannel,
+				PageToken: "%%%not-base64%%%",
+				PageSize:  10,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := service.List(ctx, tc.filter); !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("List() error = %v, want ErrInvalidArgument", err)
+			}
+		})
+	}
 }

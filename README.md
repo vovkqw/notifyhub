@@ -10,7 +10,7 @@ REST gateway передаёт запросы в gRPC. Ошибки REST возв
 
 `/readyz` проверяет только PostgreSQL запросом `SELECT 1` с таймаутом 500 мс и возвращает `503`, если база недоступна; RabbitMQ не проверяется. `/metrics` не смонтирован на публичном порту `:8081` и доступен только на `:9191`.
 
-`POST /v1/notifications` реализован: создаёт email- или webhook-уведомление и возвращает `202 Accepted` с идентификатором. Остальные методы `NotificationService` (`GetNotification`, `ListNotifications`, `CancelNotification`) и методы управления webhook-endpoint'ами возвращают `Unimplemented`.
+`POST /v1/notifications` реализован: создаёт email- или webhook-уведомление и возвращает `202 Accepted` с идентификатором. `GET /v1/notifications/{id}` возвращает уведомление и историю попыток по возрастанию `attempt_no`, `GET /v1/notifications` - страницу списка с фильтрами по статусу и каналу, `POST /v1/notifications/{id}/cancel` отменяет уведомление, которое ещё не доставлено. Методы управления webhook-endpoint'ами (`CreateWebhookEndpoint`, `ListWebhookEndpoints`, `DisableWebhookEndpoint`) возвращают `Unimplemented`.
 
 При `APP_ENV=dev` и `GRPC_REFLECTION=true` на gRPC-сервере включён reflection.
 
@@ -83,6 +83,39 @@ curl -i -X POST http://localhost:8081/v1/notifications \
 ```
 
 Ответ - `202 Accepted` с объектом `notification`, включая `id`, канал, статус и данные. Повтор запроса с тем же ключом и тем же телом возвращает тот же `id` без создания нового уведомления. Если ключ совпадает, а тело отличается, возвращается `409 Conflict` с `reason: IDEMPOTENCY_CONFLICT`.
+
+## Чтение и отмена уведомлений
+
+`GET /v1/notifications/{id}` возвращает уведомление и массив `attempts`, отсортированный по `attempt_no`:
+
+```sh
+curl -i http://localhost:8081/v1/notifications/<id> \
+  -H 'X-API-Key: dev-api-key-change-me-123456'
+```
+
+`GET /v1/notifications` возвращает страницу списка без `attempts`. `page_size=0` означает размер по умолчанию (20), ненулевой `page_size` должен быть от 1 до 100. `status` и `channel` принимают имена enum (`STATUS_PENDING`, `CHANNEL_EMAIL` и т.п.); `STATUS_UNSPECIFIED` и `CHANNEL_UNSPECIFIED` означают отсутствие фильтра:
+
+```sh
+curl -i 'http://localhost:8081/v1/notifications?page_size=2' \
+  -H 'X-API-Key: dev-api-key-change-me-123456'
+
+curl -i 'http://localhost:8081/v1/notifications?page_size=2&page_token=<next_page_token>' \
+  -H 'X-API-Key: dev-api-key-change-me-123456'
+
+curl -i 'http://localhost:8081/v1/notifications?status=STATUS_PENDING&channel=CHANNEL_EMAIL' \
+  -H 'X-API-Key: dev-api-key-change-me-123456'
+```
+
+Ответ содержит `notifications` и `next_page_token`; пустой `next_page_token` означает последнюю страницу.
+
+`POST /v1/notifications/{id}/cancel` переводит уведомление из `pending`, `scheduled` или `retrying` в `canceled`:
+
+```sh
+curl -i -X POST http://localhost:8081/v1/notifications/<id>/cancel \
+  -H 'X-API-Key: dev-api-key-change-me-123456'
+```
+
+Успешная отмена возвращает `200` с обновлённым `notification`. Для несуществующего `id` возвращается `404`, для уведомления в терминальном статусе - `412` с `reason: INVALID_STATE`, для некорректного `id`, `page_token` или `page_size` - `400` с `reason: INVALID_ARGUMENT`.
 
 ## Проверка gRPC
 

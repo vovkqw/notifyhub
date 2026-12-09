@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,8 @@ const (
 	scheduledThreshold      = time.Second
 	idempotencyTTL          = 24 * time.Hour
 	uniqueViolationCode     = "23505"
+	defaultPageSize         = 20
+	maxPageSize             = 100
 )
 
 // CreateInput - проверенный входной объект домена для создания уведомления.
@@ -129,6 +132,176 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Notification, err
 	}
 
 	return notificationFromStore(created), nil
+}
+
+// GetResult - уведомление вместе с историей попыток.
+type GetResult struct {
+	Notification Notification
+	Attempts     []Attempt
+}
+
+// ListFilter - фильтры и позиция для списка уведомлений.
+type ListFilter struct {
+	Status    *Status
+	Channel   *Channel
+	PageToken string
+	PageSize  int
+}
+
+// ListResult - страница уведомлений и курсор следующей страницы.
+type ListResult struct {
+	Notifications []Notification
+	NextPageToken string
+}
+
+// Get возвращает уведомление и его попытки в порядке attempt_no.
+func (s *Service) Get(ctx context.Context, id uuid.UUID) (GetResult, error) {
+	row, err := s.store.Queries().GetNotification(ctx, toPgUUID(id))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return GetResult{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+		}
+		return GetResult{}, fmt.Errorf("get notification %s: %w", id, err)
+	}
+
+	attempts, err := s.store.Queries().ListNotificationAttempts(ctx, toPgUUID(id))
+	if err != nil {
+		return GetResult{}, fmt.Errorf("list notification attempts %s: %w", id, err)
+	}
+
+	result := GetResult{
+		Notification: notificationFromStore(row),
+		Attempts:     make([]Attempt, 0, len(attempts)),
+	}
+	for _, attempt := range attempts {
+		result.Attempts = append(result.Attempts, attemptFromStore(attempt))
+	}
+
+	return result, nil
+}
+
+// List отдаёт страницу уведомлений по курсору (created_at, id).
+func (s *Service) List(ctx context.Context, filter ListFilter) (ListResult, error) {
+	pageSize, err := normalizePageSize(filter.PageSize)
+	if err != nil {
+		return ListResult{}, err
+	}
+	if filter.Status != nil && !filter.Status.Valid() {
+		return ListResult{}, fmt.Errorf("%w: unknown status %q", ErrInvalidArgument, *filter.Status)
+	}
+	if filter.Channel != nil && !filter.Channel.Valid() {
+		return ListResult{}, fmt.Errorf("%w: unknown channel %q", ErrInvalidArgument, *filter.Channel)
+	}
+
+	params := store.ListNotificationsParams{
+		PageSize: int32(pageSize + 1), //nolint:gosec // pageSize ограничен 100
+	}
+	if filter.Status != nil {
+		params.Status = pgtype.Text{String: string(*filter.Status), Valid: true}
+	}
+	if filter.Channel != nil {
+		params.Channel = pgtype.Text{String: string(*filter.Channel), Valid: true}
+	}
+	if filter.PageToken != "" {
+		createdAt, id, err := decodeCursor(filter.PageToken)
+		if err != nil {
+			return ListResult{}, fmt.Errorf("%w: invalid page token", ErrInvalidArgument)
+		}
+		params.CursorCreatedAt = toPgTimestamptz(createdAt)
+		params.CursorID = toPgUUID(id)
+	}
+
+	rows, err := s.store.Queries().ListNotifications(ctx, params)
+	if err != nil {
+		return ListResult{}, fmt.Errorf("list notifications: %w", err)
+	}
+
+	hasNext := len(rows) > pageSize
+	if hasNext {
+		rows = rows[:pageSize]
+	}
+
+	result := ListResult{
+		Notifications: make([]Notification, 0, len(rows)),
+	}
+	for _, row := range rows {
+		result.Notifications = append(result.Notifications, notificationFromStore(row))
+	}
+	if hasNext && len(result.Notifications) > 0 {
+		result.NextPageToken = encodeCursor(result.Notifications[len(result.Notifications)-1])
+	}
+
+	return result, nil
+}
+
+// normalizePageSize проверяет размер страницы и подставляет значение по умолчанию.
+func normalizePageSize(pageSize int) (int, error) {
+	switch {
+	case pageSize == 0:
+		return defaultPageSize, nil
+	case pageSize < 1 || pageSize > maxPageSize:
+		return 0, fmt.Errorf("%w: page size must be between 1 and %d", ErrInvalidArgument, maxPageSize)
+	default:
+		return pageSize, nil
+	}
+}
+
+// Cancel отменяет уведомление, если оно ещё не в терминальном статусе.
+func (s *Service) Cancel(ctx context.Context, id uuid.UUID) (Notification, error) {
+	row, err := s.store.Queries().CancelNotification(ctx, toPgUUID(id))
+	if err == nil {
+		return notificationFromStore(row), nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return Notification{}, fmt.Errorf("cancel notification %s: %w", id, err)
+	}
+
+	existing, err := s.store.Queries().GetNotification(ctx, toPgUUID(id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Notification{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	if err != nil {
+		return Notification{}, fmt.Errorf("get notification %s after cancel: %w", id, err)
+	}
+
+	switch Status(existing.Status) {
+	case StatusCanceled:
+		return notificationFromStore(existing), nil
+	case StatusDelivered, StatusFailed, StatusDead:
+		return Notification{}, fmt.Errorf("%w: %s", ErrInvalidState, id)
+	default:
+		return Notification{}, fmt.Errorf("%w: %s", ErrInvalidState, id)
+	}
+}
+
+// encodeCursor собирает base64url-курсор из created_at и id.
+func encodeCursor(n Notification) string {
+	raw := n.CreatedAt.UTC().Format(time.RFC3339Nano) + "|" + n.ID.String()
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+// decodeCursor разбирает base64url-курсор.
+func decodeCursor(token string) (time.Time, uuid.UUID, error) {
+	if token == "" {
+		return time.Time{}, uuid.Nil, fmt.Errorf("%w: page token is empty", ErrInvalidArgument)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return time.Time{}, uuid.Nil, fmt.Errorf("%w: decode page token: %v", ErrInvalidArgument, err)
+	}
+	parts := strings.SplitN(string(raw), "|", 2)
+	if len(parts) != 2 {
+		return time.Time{}, uuid.Nil, fmt.Errorf("%w: page token must contain time and id", ErrInvalidArgument)
+	}
+	createdAt, err := time.Parse(time.RFC3339Nano, parts[0])
+	if err != nil {
+		return time.Time{}, uuid.Nil, fmt.Errorf("%w: parse page token time: %v", ErrInvalidArgument, err)
+	}
+	id, err := uuid.Parse(parts[1])
+	if err != nil {
+		return time.Time{}, uuid.Nil, fmt.Errorf("%w: parse page token id: %v", ErrInvalidArgument, err)
+	}
+	return createdAt, id, nil
 }
 
 // createPlan описывает проверенную и нормализованную форму CreateInput.
@@ -371,6 +544,30 @@ func notificationFromStore(row store.Notification) Notification {
 		CreatedAt:         timestamptzFromPg(row.CreatedAt),
 		UpdatedAt:         timestamptzFromPg(row.UpdatedAt),
 	}
+}
+
+func attemptFromStore(row store.NotificationAttempt) Attempt {
+	return Attempt{
+		ID:             row.ID,
+		NotificationID: uuidFromPg(row.NotificationID),
+		AttemptNo:      int(row.AttemptNo),
+		Outcome:        Outcome(row.Outcome),
+		ProviderStatus: int4FromPg(row.ProviderStatus),
+		Error:          textFromPg(row.Error),
+		DurationMS:     int4FromPg(row.DurationMs),
+		StartedAt:      timestamptzFromPg(row.StartedAt),
+		FinishedAt:     timestamptzPtrFromPg(row.FinishedAt),
+	}
+}
+
+func int4FromPg(value pgtype.Int4) *int32 {
+	if !value.Valid {
+		return nil
+	}
+
+	result := value.Int32
+
+	return &result
 }
 
 func toPgUUID(id uuid.UUID) pgtype.UUID {

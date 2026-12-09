@@ -87,6 +87,93 @@ func (h *notificationHandler) CreateNotification(
 	return &notifyv1.CreateNotificationResponse{Notification: message}, nil
 }
 
+// GetNotification возвращает уведомление и историю его попыток доставки.
+func (h *notificationHandler) GetNotification(
+	ctx context.Context,
+	req *notifyv1.GetNotificationRequest,
+) (*notifyv1.GetNotificationResponse, error) {
+	id, err := uuid.Parse(req.GetId())
+	if err != nil {
+		return nil, statusError(codes.InvalidArgument, reasonInvalidArgument)
+	}
+
+	result, err := h.svc.Get(ctx, id)
+	if err != nil {
+		return nil, notificationStatusError(err)
+	}
+
+	message, err := notificationToProto(result.Notification)
+	if err != nil {
+		return nil, statusError(codes.Internal, reasonInternal)
+	}
+	message.Attempts = attemptsToProto(result.Attempts)
+
+	return &notifyv1.GetNotificationResponse{Notification: message}, nil
+}
+
+// ListNotifications возвращает страницу уведомлений без истории попыток.
+func (h *notificationHandler) ListNotifications(
+	ctx context.Context,
+	req *notifyv1.ListNotificationsRequest,
+) (*notifyv1.ListNotificationsResponse, error) {
+	channel, err := notificationChannelFromProto(req.GetChannel())
+	if err != nil {
+		return nil, notificationStatusError(err)
+	}
+
+	status, err := notificationStatusFromProto(req.GetStatus())
+	if err != nil {
+		return nil, notificationStatusError(err)
+	}
+
+	result, err := h.svc.List(ctx, notification.ListFilter{
+		Status:    status,
+		Channel:   channel,
+		PageToken: req.GetPageToken(),
+		PageSize:  int(req.GetPageSize()),
+	})
+	if err != nil {
+		return nil, notificationStatusError(err)
+	}
+
+	notifications := make([]*notifyv1.Notification, 0, len(result.Notifications))
+	for _, item := range result.Notifications {
+		message, err := notificationToProto(item)
+		if err != nil {
+			return nil, statusError(codes.Internal, reasonInternal)
+		}
+		notifications = append(notifications, message)
+	}
+
+	return &notifyv1.ListNotificationsResponse{
+		Notifications: notifications,
+		NextPageToken: result.NextPageToken,
+	}, nil
+}
+
+// CancelNotification отменяет уведомление, которое ещё не доставлено.
+func (h *notificationHandler) CancelNotification(
+	ctx context.Context,
+	req *notifyv1.CancelNotificationRequest,
+) (*notifyv1.CancelNotificationResponse, error) {
+	id, err := uuid.Parse(req.GetId())
+	if err != nil {
+		return nil, statusError(codes.InvalidArgument, reasonInvalidArgument)
+	}
+
+	canceled, err := h.svc.Cancel(ctx, id)
+	if err != nil {
+		return nil, notificationStatusError(err)
+	}
+
+	message, err := notificationToProto(canceled)
+	if err != nil {
+		return nil, statusError(codes.Internal, reasonInternal)
+	}
+
+	return &notifyv1.CancelNotificationResponse{Notification: message}, nil
+}
+
 // notificationStatusError отображает ошибки домена в публичный контракт
 // gRPC-ошибок.
 func notificationStatusError(err error) error {
@@ -195,6 +282,90 @@ func notificationStatusToProto(status notification.Status) notifyv1.Status {
 	default:
 		return notifyv1.Status_STATUS_UNSPECIFIED
 	}
+}
+
+func notificationChannelFromProto(channel notifyv1.Channel) (*notification.Channel, error) {
+	switch channel {
+	case notifyv1.Channel_CHANNEL_UNSPECIFIED:
+		return nil, nil
+	case notifyv1.Channel_CHANNEL_EMAIL:
+		value := notification.ChannelEmail
+		return &value, nil
+	case notifyv1.Channel_CHANNEL_WEBHOOK:
+		value := notification.ChannelWebhook
+		return &value, nil
+	default:
+		return nil, fmt.Errorf("%w: unknown channel %d", notification.ErrInvalidArgument, channel)
+	}
+}
+
+func notificationStatusFromProto(status notifyv1.Status) (*notification.Status, error) {
+	switch status {
+	case notifyv1.Status_STATUS_UNSPECIFIED:
+		return nil, nil
+	case notifyv1.Status_STATUS_PENDING:
+		value := notification.StatusPending
+		return &value, nil
+	case notifyv1.Status_STATUS_SCHEDULED:
+		value := notification.StatusScheduled
+		return &value, nil
+	case notifyv1.Status_STATUS_RETRYING:
+		value := notification.StatusRetrying
+		return &value, nil
+	case notifyv1.Status_STATUS_DELIVERED:
+		value := notification.StatusDelivered
+		return &value, nil
+	case notifyv1.Status_STATUS_FAILED:
+		value := notification.StatusFailed
+		return &value, nil
+	case notifyv1.Status_STATUS_DEAD:
+		value := notification.StatusDead
+		return &value, nil
+	case notifyv1.Status_STATUS_CANCELED:
+		value := notification.StatusCanceled
+		return &value, nil
+	default:
+		return nil, fmt.Errorf("%w: unknown status %d", notification.ErrInvalidArgument, status)
+	}
+}
+
+func attemptsToProto(attempts []notification.Attempt) []*notifyv1.DeliveryAttempt {
+	result := make([]*notifyv1.DeliveryAttempt, 0, len(attempts))
+	for _, attempt := range attempts {
+		result = append(result, &notifyv1.DeliveryAttempt{
+			AttemptNo:      int32(attempt.AttemptNo), //nolint:gosec // номера попыток помещаются в proto-целое
+			Outcome:        attemptOutcomeToProto(attempt.Outcome),
+			ProviderStatus: int32Value(attempt.ProviderStatus),
+			Error:          stringValue(attempt.Error),
+			DurationMs:     int32Value(attempt.DurationMS),
+			StartedAt:      timestampOrNil(attempt.StartedAt),
+			FinishedAt:     timestampPointerOrNil(attempt.FinishedAt),
+		})
+	}
+
+	return result
+}
+
+func attemptOutcomeToProto(outcome notification.Outcome) notifyv1.AttemptOutcome {
+	switch outcome {
+	case notification.OutcomeSuccess:
+		return notifyv1.AttemptOutcome_ATTEMPT_OUTCOME_SUCCESS
+	case notification.OutcomeTransientError:
+		return notifyv1.AttemptOutcome_ATTEMPT_OUTCOME_TRANSIENT_ERROR
+	case notification.OutcomePermanentError:
+		return notifyv1.AttemptOutcome_ATTEMPT_OUTCOME_PERMANENT_ERROR
+	case notification.OutcomeCanceled:
+		return notifyv1.AttemptOutcome_ATTEMPT_OUTCOME_CANCELED
+	default:
+		return notifyv1.AttemptOutcome_ATTEMPT_OUTCOME_UNSPECIFIED
+	}
+}
+
+func int32Value(value *int32) int32 {
+	if value == nil {
+		return 0
+	}
+	return *value
 }
 
 func stringValue(value *string) string {
