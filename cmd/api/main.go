@@ -14,9 +14,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc"
 
 	"github.com/vovkqw/notifyhub/internal/api"
+	"github.com/vovkqw/notifyhub/internal/api/gateway"
 	"github.com/vovkqw/notifyhub/internal/config"
 	"github.com/vovkqw/notifyhub/internal/observability"
 	"github.com/vovkqw/notifyhub/internal/version"
@@ -40,6 +42,12 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("create database pool: %w", err)
+	}
+	defer pool.Close()
+
 	lis, err := net.Listen("tcp", cfg.GRPCAddr)
 	if err != nil {
 		return fmt.Errorf("listen grpc %s: %w", cfg.GRPCAddr, err)
@@ -51,16 +59,34 @@ func run() error {
 		return fmt.Errorf("create api server: %w", err)
 	}
 
+	gw, err := gateway.New(ctx, cfg.GRPCAddr, logger)
+	if err != nil {
+		apiSrv.GRPC.Stop()
+		if closeErr := lis.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			logger.Error("close grpc listener", "error", closeErr)
+		}
+		return fmt.Errorf("create http gateway: %w", err)
+	}
+
 	httpSrv := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           newHandler(logger),
+		Handler:           newRootHandler(gw, pool),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
-	errCh := make(chan error, 2)
+	metricsSrv := &http.Server{
+		Addr:              cfg.MetricsAddr,
+		Handler:           gateway.MetricsHandler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	errCh := make(chan error, 3)
 	go func() {
 		if err := apiSrv.GRPC.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 			errCh <- fmt.Errorf("serve grpc: %w", err)
@@ -71,9 +97,15 @@ func run() error {
 			errCh <- fmt.Errorf("serve http: %w", err)
 		}
 	}()
+	go func() {
+		if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("serve metrics: %w", err)
+		}
+	}()
 
 	logger.Info("starting grpc server", "addr", cfg.GRPCAddr)
 	logger.Info("starting http server", "addr", cfg.HTTPAddr)
+	logger.Info("starting metrics server", "addr", cfg.MetricsAddr)
 
 	var runErr error
 	select {
@@ -112,6 +144,25 @@ func run() error {
 		}
 	}
 
+	if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("shutdown metrics server", "error", err)
+		if closeErr := metricsSrv.Close(); closeErr != nil {
+			logger.Error("close metrics server", "error", closeErr)
+		}
+		if runErr == nil {
+			runErr = fmt.Errorf("shutdown metrics server: %w", err)
+		}
+	}
+
+	if err := gw.Close(); err != nil {
+		logger.Error("close http gateway", "error", err)
+		if runErr == nil {
+			runErr = fmt.Errorf("close http gateway: %w", err)
+		}
+	}
+
+	pool.Close()
+
 	if err := lis.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 		logger.Error("close grpc listener", "error", err)
 	}
@@ -122,6 +173,14 @@ func run() error {
 
 	logger.Info("api server stopped")
 	return nil
+}
+
+func newRootHandler(gw *gateway.Gateway, pool *pgxpool.Pool) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET /healthz", gateway.HealthHandler())
+	mux.Handle("GET /readyz", gateway.ReadyHandler(pool))
+	mux.Handle("/", gw.Handler)
+	return mux
 }
 
 func newHandler(logger *slog.Logger) http.Handler {

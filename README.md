@@ -4,7 +4,13 @@
 
 ## Что уже есть
 
-Локальная инфраструктура в Docker Compose: PostgreSQL, RabbitMQ, MailHog и Jaeger. API не подключён к PostgreSQL и RabbitMQ. HTTP-сервер на `:8081` отдаёт `GET /healthz`, gRPC-сервер на `:50051` предоставляет health-сервис; бизнес-RPC возвращают `Unimplemented`.
+Локальная инфраструктура в Docker Compose: PostgreSQL, RabbitMQ, MailHog и Jaeger. API создаёт пул соединений с PostgreSQL без проверки при старте. Публичный HTTP-сервер на `:8081` отдаёт REST gateway `/v1/*`, `GET /healthz` и `GET /readyz`; отдельный сервер на `:9191` отдаёт `/metrics`. gRPC-сервер на `:50051` предоставляет health-сервис и бизнес-сервисы.
+
+REST gateway передаёт запросы в gRPC. Ошибки REST возвращаются как `application/problem+json` с полями `status`, `detail`, `reason` и `request_id`. В ответе есть `X-Request-ID`: значение берётся из запроса или генерируется. Rate limit для `/v1/*` — 100 rps, burst 200, in-memory на каждый инстанс: при нескольких инстансах лимит действует отдельно в каждом.
+
+`/readyz` проверяет только PostgreSQL запросом `SELECT 1` с таймаутом 500 мс и возвращает `503`, если база недоступна; RabbitMQ не проверяется. `/metrics` не смонтирован на публичном порту `:8081` и доступен только на `:9191`.
+
+Бизнес-обработчики REST ещё не реализованы: маршруты `/v1/*` существуют, но соответствующие gRPC-методы возвращают `Unimplemented`.
 
 При `APP_ENV=dev` и `GRPC_REFLECTION=true` на gRPC-сервере включён reflection.
 
@@ -16,7 +22,7 @@ set -a; . ./.env; set +a
 go run ./cmd/api
 ```
 
-HTTP слушает `:8081`, gRPC — `:50051`. Переменные в `.env.example` предназначены только для локальной разработки.
+HTTP слушает `:8081`, gRPC — `:50051`, метрики — `:9191`. Переменные в `.env.example` предназначены только для локальной разработки.
 
 ## Требования
 
@@ -46,8 +52,19 @@ make migrate-up
 | Jaeger UI | `http://localhost:16686` |
 | OTLP gRPC | `localhost:4317` |
 | OTLP HTTP | `localhost:4318` |
-| API (HTTP) | `http://localhost:8081`, `GET /healthz` |
+| API (HTTP) | `http://localhost:8081`, REST `/v1/*`, `GET /healthz`, `GET /readyz` |
+| API metrics | `http://localhost:9191/metrics` |
 | gRPC | `localhost:50051` |
+
+## Проверка HTTP
+
+```sh
+curl -i http://localhost:8081/healthz
+curl -i http://localhost:8081/readyz
+curl -s http://localhost:9191/metrics
+```
+
+`/healthz` возвращает `200`, пока процесс жив. `/readyz` возвращает `200` при доступной PostgreSQL и `503` при ошибке подключения к ней. Метрики отдаются только на `:9191`.
 
 ## Проверка gRPC
 
