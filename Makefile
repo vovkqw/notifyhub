@@ -1,5 +1,5 @@
 GO ?= go
-COMPOSE ?= docker compose -f deploy/docker-compose.yml
+COMPOSE ?= docker compose --env-file .env -f deploy/docker-compose.yml
 GOBIN := $(shell $(GO) env GOPATH)/bin
 BUF ?= $(GOBIN)/buf
 SQLC ?= $(GOBIN)/sqlc
@@ -10,14 +10,15 @@ LDFLAGS := -X github.com/vovkqw/notifyhub/internal/version.Version=$(VERSION)
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build test test-race lint fmt proto sqlc migrate-up migrate-down up down ps e2e bench
+.PHONY: help build test test-race lint fmt proto sqlc migrate-up migrate-down migrate-status migrate-version up down down-v ps e2e bench
 
 help: ## List available targets
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
 
-build: ## Build the API binary
+build: ## Build the API and migrate binaries
 	mkdir -p bin
 	$(GO) build -ldflags "$(LDFLAGS)" -o bin/api ./cmd/api
+	$(GO) build -ldflags "$(LDFLAGS)" -o bin/migrate ./cmd/migrate
 
 test: ## Run unit tests
 	$(GO) test ./...
@@ -38,16 +39,29 @@ sqlc: ## Generate database code
 	$(SQLC) generate
 
 migrate-up: ## Apply database migrations
-	$(GO) run ./cmd/migrate up
+	@test -f .env || { echo "error: .env not found; copy .env.example to .env" >&2; exit 1; }
+	@set -a; . ./.env; set +a; $(GO) run ./cmd/migrate up
 
 migrate-down: ## Roll back database migrations
-	$(GO) run ./cmd/migrate down
+	@test -f .env || { echo "error: .env not found; copy .env.example to .env" >&2; exit 1; }
+	@set -a; . ./.env; set +a; $(GO) run ./cmd/migrate down
+
+migrate-status: ## Show applied database migrations
+	@test -f .env || { echo "error: .env not found; copy .env.example to .env" >&2; exit 1; }
+	@set -a; . ./.env; set +a; $(GO) run ./cmd/migrate status
+
+migrate-version: ## Show current database migration version
+	@test -f .env || { echo "error: .env not found; copy .env.example to .env" >&2; exit 1; }
+	@set -a; . ./.env; set +a; $(GO) run ./cmd/migrate version
 
 up: ## Start the local stack
-	$(COMPOSE) up -d
+	$(COMPOSE) up -d --wait
 
 down: ## Stop the local stack
 	$(COMPOSE) down
+
+down-v: ## Stop the local stack and delete its volumes
+	$(COMPOSE) down -v
 
 ps: ## Show local stack status
 	$(COMPOSE) ps

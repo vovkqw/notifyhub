@@ -8,6 +8,8 @@
 
 # Build output and test artifacts
 bin/
+/api
+/migrate
 coverage.out
 *.test
 

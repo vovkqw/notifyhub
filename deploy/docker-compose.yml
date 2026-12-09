@@ -1,0 +1,85 @@
+name: notifyhub
+
+networks:
+  notifyhub:
+    driver: bridge
+
+volumes:
+  pg_data:
+  rabbit_data:
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: notifyhub-postgres
+    environment:
+      POSTGRES_USER: notifyhub
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: notifyhub
+    ports:
+      - "5433:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notifyhub -d notifyhub"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - notifyhub
+
+  rabbitmq:
+    image: rabbitmq:4.1-management
+    container_name: notifyhub-rabbitmq
+    hostname: notifyhub-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-notifyhub}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+      - "15692:15692"
+    volumes:
+      - rabbit_data:/var/lib/rabbitmq
+      - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+    networks:
+      - notifyhub
+
+  mailhog:
+    image: mailhog/mailhog:v1.0.1
+    container_name: notifyhub-mailhog
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8025/api/v2/messages"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - notifyhub
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    container_name: notifyhub-jaeger
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    mem_limit: 512m
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+      - "16686:16686"
+      - "14269:14269"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:16686/"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - notifyhub

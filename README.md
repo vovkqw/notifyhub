@@ -1,0 +1,69 @@
+# NotifyHub
+
+Сервис асинхронной доставки email и webhook-уведомлений.
+
+## Что уже есть
+
+Локальная инфраструктура в Docker Compose: PostgreSQL, RabbitMQ, MailHog и Jaeger. API пока не подключён к PostgreSQL и RabbitMQ; доступен только `GET /healthz`.
+
+`make up` поднимает только инфраструктуру. Приложение запускается отдельно и читает переменные из окружения; `.env` автоматически не загружается:
+
+```sh
+cp .env.example .env
+set -a; . ./.env; set +a
+go run ./cmd/api
+```
+
+API слушает `:8081`. Переменные в `.env.example` предназначены только для локальной разработки.
+
+## Требования
+
+Go 1.27, Docker Desktop с Docker Compose, GNU make.
+
+## Быстрый старт
+
+```sh
+cp .env.example .env
+make up
+make ps
+make migrate-up
+```
+
+`make up` ждёт, пока все четыре контейнера станут healthy. `make ps` показывает статус.
+
+## Порты
+
+| Сервис | Адрес |
+|---|---|
+| PostgreSQL | `localhost:5433`, база и пользователь `notifyhub`, пароль из `.env` |
+| RabbitMQ AMQP | `localhost:5672` |
+| RabbitMQ Management UI | `http://localhost:15672` |
+| RabbitMQ metrics | `http://localhost:15692/metrics` |
+| MailHog SMTP | `localhost:1025` |
+| MailHog UI и API | `http://localhost:8025` |
+| Jaeger UI | `http://localhost:16686` |
+| OTLP gRPC | `localhost:4317` |
+| OTLP HTTP | `localhost:4318` |
+| API | `http://localhost:8081`, пока только `/healthz` |
+
+## Миграции
+
+```sh
+make migrate-up
+make migrate-down
+make migrate-status
+make migrate-version
+```
+
+Миграции встроены в `cmd/migrate`; `DATABASE_URL` берётся из `.env`. Повторный `make migrate-up` не падает.
+
+## Остановка
+
+```sh
+make down
+make down-v
+```
+
+`make down` останавливает контейнеры и сохраняет данные. `make down-v` удаляет контейнеры и volume. `make down -v` не работает: GNU make перехватывает `-v` как свой флаг; используйте `make down-v`.
+
+`make sqlc`, app-сервисы в compose и e2e появятся позже. Документация: [SPEC.md](docs/SPEC.md), [DECISIONS.md](docs/DECISIONS.md).
