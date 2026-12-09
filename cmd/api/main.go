@@ -7,12 +7,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
+	"google.golang.org/grpc"
+
+	"github.com/vovkqw/notifyhub/internal/api"
 	"github.com/vovkqw/notifyhub/internal/config"
 	"github.com/vovkqw/notifyhub/internal/observability"
 	"github.com/vovkqw/notifyhub/internal/version"
@@ -36,7 +40,18 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	srv := &http.Server{
+	lis, err := net.Listen("tcp", cfg.GRPCAddr)
+	if err != nil {
+		return fmt.Errorf("listen grpc %s: %w", cfg.GRPCAddr, err)
+	}
+
+	apiSrv, err := api.NewServer(cfg, logger)
+	if err != nil {
+		_ = lis.Close()
+		return fmt.Errorf("create api server: %w", err)
+	}
+
+	httpSrv := &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           newHandler(logger),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -45,18 +60,25 @@ func run() error {
 		IdleTimeout:       60 * time.Second,
 	}
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+		if err := apiSrv.GRPC.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			errCh <- fmt.Errorf("serve grpc: %w", err)
+		}
+	}()
+	go func() {
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("serve http: %w", err)
 		}
 	}()
 
-	logger.Info("starting api server", "addr", cfg.HTTPAddr)
+	logger.Info("starting grpc server", "addr", cfg.GRPCAddr)
+	logger.Info("starting http server", "addr", cfg.HTTPAddr)
 
+	var runErr error
 	select {
-	case err := <-errCh:
-		return fmt.Errorf("serve http: %w", err)
+	case runErr = <-errCh:
+		logger.Error("server failed", "error", runErr)
 	case <-ctx.Done():
 		logger.Info("shutdown signal received")
 	}
@@ -64,12 +86,38 @@ func run() error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		// Force-close connections that keep graceful shutdown from completing.
-		if closeErr := srv.Close(); closeErr != nil {
-			logger.Error("close server", "error", closeErr)
+	apiSrv.Health.Shutdown()
+
+	grpcDone := make(chan struct{})
+	go func() {
+		apiSrv.GRPC.GracefulStop()
+		close(grpcDone)
+	}()
+
+	select {
+	case <-grpcDone:
+	case <-shutdownCtx.Done():
+		logger.Warn("grpc graceful stop timed out; forcing stop")
+		apiSrv.GRPC.Stop()
+		<-grpcDone
+	}
+
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("shutdown http server", "error", err)
+		if closeErr := httpSrv.Close(); closeErr != nil {
+			logger.Error("close http server", "error", closeErr)
 		}
-		return fmt.Errorf("shutdown http server: %w", err)
+		if runErr == nil {
+			runErr = fmt.Errorf("shutdown http server: %w", err)
+		}
+	}
+
+	if err := lis.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		logger.Error("close grpc listener", "error", err)
+	}
+
+	if runErr != nil {
+		return runErr
 	}
 
 	logger.Info("api server stopped")

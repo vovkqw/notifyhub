@@ -25,6 +25,7 @@ func setEnv(t *testing.T, overrides map[string]string) {
 		"API_KEY":                     testAPIKey,
 		"HTTP_ADDR":                   "",
 		"GRPC_ADDR":                   "",
+		"GRPC_REFLECTION":             "",
 		"METRICS_ADDR":                "",
 		"DATABASE_URL":                "postgres://user:pass@localhost:5432/notifyhub?sslmode=disable",
 		"RABBITMQ_URL":                "amqp://guest:guest@localhost:5672/",
@@ -58,6 +59,7 @@ func TestLoadValid(t *testing.T) {
 		"API_KEY":                     "abcdefghijklmnopqrstuvwx",
 		"HTTP_ADDR":                   "127.0.0.1:18080",
 		"GRPC_ADDR":                   "127.0.0.1:19051",
+		"GRPC_REFLECTION":             "true",
 		"METRICS_ADDR":                "127.0.0.1:19091",
 		"DATABASE_URL":                "postgresql://app:secret@db.example.com:5432/notifyhub?sslmode=require",
 		"RABBITMQ_URL":                "amqps://app:secret@mq.example.com:5671/notify",
@@ -93,6 +95,9 @@ func TestLoadValid(t *testing.T) {
 	}
 	if cfg.GRPCAddr != "127.0.0.1:19051" {
 		t.Errorf("GRPCAddr = %q, want %q", cfg.GRPCAddr, "127.0.0.1:19051")
+	}
+	if !cfg.GRPCReflection {
+		t.Error("GRPCReflection = false, want true")
 	}
 	if cfg.MetricsAddr != "127.0.0.1:19091" {
 		t.Errorf("MetricsAddr = %q, want %q", cfg.MetricsAddr, "127.0.0.1:19091")
@@ -164,6 +169,9 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.GRPCAddr != ":50051" {
 		t.Errorf("GRPCAddr = %q, want %q", cfg.GRPCAddr, ":50051")
+	}
+	if cfg.GRPCReflection {
+		t.Error("GRPCReflection = true, want false")
 	}
 	if cfg.MetricsAddr != ":9091" {
 		t.Errorf("MetricsAddr = %q, want %q", cfg.MetricsAddr, ":9091")

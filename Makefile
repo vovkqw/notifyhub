@@ -32,8 +32,9 @@ lint: ## Run golangci-lint
 fmt: ## Format Go sources
 	$(GO) fmt ./...
 
-proto: ## Lint protobuf definitions
-	$(BUF) lint
+proto: ## Lint and generate protobuf code
+	PATH="$(GOBIN):$$PATH" $(BUF) lint
+	PATH="$(GOBIN):$$PATH" $(BUF) generate
 
 sqlc: ## Generate database code
 	$(SQLC) generate

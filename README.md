@@ -4,7 +4,9 @@
 
 ## Что уже есть
 
-Локальная инфраструктура в Docker Compose: PostgreSQL, RabbitMQ, MailHog и Jaeger. API пока не подключён к PostgreSQL и RabbitMQ; доступен только `GET /healthz`.
+Локальная инфраструктура в Docker Compose: PostgreSQL, RabbitMQ, MailHog и Jaeger. API не подключён к PostgreSQL и RabbitMQ. HTTP-сервер на `:8081` отдаёт `GET /healthz`, gRPC-сервер на `:50051` предоставляет health-сервис; бизнес-RPC возвращают `Unimplemented`.
+
+При `APP_ENV=dev` и `GRPC_REFLECTION=true` на gRPC-сервере включён reflection.
 
 `make up` поднимает только инфраструктуру. Приложение запускается отдельно и читает переменные из окружения; `.env` автоматически не загружается:
 
@@ -14,7 +16,7 @@ set -a; . ./.env; set +a
 go run ./cmd/api
 ```
 
-API слушает `:8081`. Переменные в `.env.example` предназначены только для локальной разработки.
+HTTP слушает `:8081`, gRPC — `:50051`. Переменные в `.env.example` предназначены только для локальной разработки.
 
 ## Требования
 
@@ -44,7 +46,18 @@ make migrate-up
 | Jaeger UI | `http://localhost:16686` |
 | OTLP gRPC | `localhost:4317` |
 | OTLP HTTP | `localhost:4318` |
-| API | `http://localhost:8081`, пока только `/healthz` |
+| API (HTTP) | `http://localhost:8081`, `GET /healthz` |
+| gRPC | `localhost:50051` |
+
+## Проверка gRPC
+
+Health-сервис доступен без API-ключа:
+
+```sh
+grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check
+```
+
+Бизнес-RPC требуют заголовок `x-api-key`. При включённом reflection список сервисов можно получить командой `grpcurl -plaintext localhost:50051 list`.
 
 ## Миграции
 
@@ -66,4 +79,4 @@ make down-v
 
 `make down` останавливает контейнеры и сохраняет данные. `make down-v` удаляет контейнеры и volume. `make down -v` не работает: GNU make перехватывает `-v` как свой флаг; используйте `make down-v`.
 
-`make sqlc` генерирует typed-запросы из `internal/store/queries`. App-сервисы в compose и e2e появятся позже. Документация: [SPEC.md](docs/SPEC.md), [DECISIONS.md](docs/DECISIONS.md).
+`make sqlc` генерирует typed-запросы из `internal/store/queries`, `make proto` проверяет proto-контракты и генерирует код в `gen`. Документация: [SPEC.md](docs/SPEC.md), [DECISIONS.md](docs/DECISIONS.md).

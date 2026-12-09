@@ -35,6 +35,7 @@ type Config struct {
 	APIKey               string
 	HTTPAddr             string
 	GRPCAddr             string
+	GRPCReflection       bool
 	MetricsAddr          string
 	DatabaseURL          string
 	RabbitMQURL          string
@@ -88,6 +89,10 @@ func Load() (Config, error) {
 
 	cfg.GRPCAddr = getenv("GRPC_ADDR", defaultGRPCAddr)
 	add(validateHostPort("GRPC_ADDR", cfg.GRPCAddr))
+
+	reflection, reflectionErr := boolEnv("GRPC_REFLECTION", false)
+	add(reflectionErr)
+	cfg.GRPCReflection = reflection
 
 	cfg.MetricsAddr = getenv("METRICS_ADDR", defaultMetricsAddr)
 	add(validateHostPort("METRICS_ADDR", cfg.MetricsAddr))

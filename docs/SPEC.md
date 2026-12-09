@@ -344,9 +344,9 @@ docs/                  SPEC, DECISIONS, RUNBOOK
 | Компонент | Версия | Зачем | Альтернатива | Почему не она |
 |---|---|---|---|---|
 | Go | 1.27.0 | язык и runtime | нет | — |
-| `google.golang.org/grpc` | v1.87.0 | gRPC server/client | connect-go | нужен grpc-gateway и protovalidate |
+| `google.golang.org/grpc` | v1.85.0 | gRPC server/client | connect-go | нужен grpc-gateway и protovalidate |
 | `grpc-gateway/v2` | v2.34.0 | REST из proto | ручной REST | два контракта расходятся |
-| `protovalidate-go` | v1.4.1 | валидация из proto | protoc-gen-validate | CEL и единый Buf |
+| `buf.build/go/protovalidate` | v1.4.1 | валидация из proto | protoc-gen-validate | CEL и единый Buf |
 | `google.golang.org/protobuf` | v1.36.12 | generated types | gogo/protobuf | устаревшая экосистема |
 | `pgx/v5` | v5.13.0 | PostgreSQL | database/sql + lib/pq | pgx types, pool, COPY |
 | `amqp091-go` | v1.17.0 | AMQP 0-9-1 | AMQP 1.0 | RabbitMQ 4.1 и confirms проще |
