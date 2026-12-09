@@ -6,7 +6,7 @@
 | Версия | 1.0, scope frozen |
 | Модуль | `github.com/vovkqw/notifyhub` |
 | Стек | Go 1.27, gRPC + grpc-gateway, PostgreSQL 17, RabbitMQ 4.1, MailHog, OpenTelemetry + Jaeger, Prometheus + Grafana, Docker Compose |
-| Решения | [DECISIONS.md](DECISIONS.md), ADR-1…ADR-8 |
+| Решения | [DECISIONS.md](DECISIONS.md), ADR-1…ADR-9 |
 
 ## 1. Цель
 
@@ -421,4 +421,4 @@ docs/                  SPEC, DECISIONS, RUNBOOK
 
 ## 17. Решения
 
-Архитектурные решения и альтернативы: [DECISIONS.md](DECISIONS.md), ADR-1…ADR-8.
+Архитектурные решения и альтернативы: [DECISIONS.md](DECISIONS.md), ADR-1…ADR-9.
