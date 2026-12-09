@@ -8,6 +8,7 @@ import (
 	"buf.build/go/protovalidate"
 	notifyv1 "github.com/vovkqw/notifyhub/gen/notify/v1"
 	"github.com/vovkqw/notifyhub/internal/config"
+	"github.com/vovkqw/notifyhub/internal/notification"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -23,15 +24,36 @@ type Server struct {
 	Health *health.Server
 }
 
+type serverOptions struct {
+	notificationService *notification.Service
+}
+
+// ServerOption customizes the services registered by NewServer.
+type ServerOption func(*serverOptions)
+
+// WithNotificationService registers the notification service handler.
+func WithNotificationService(svc *notification.Service) ServerOption {
+	return func(options *serverOptions) {
+		options.notificationService = svc
+	}
+}
+
 // NewServer builds the gRPC server with its interceptor chain and registers
 // the health, notification, webhook endpoint, and optional reflection services.
-func NewServer(cfg config.Config, logger *slog.Logger) (*Server, error) {
+func NewServer(cfg config.Config, logger *slog.Logger, opts ...ServerOption) (*Server, error) {
 	validator, err := protovalidate.New()
 	if err != nil {
 		return nil, fmt.Errorf("create protovalidate validator: %w", err)
 	}
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
+	}
+
+	var options serverOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&options)
+		}
 	}
 
 	grpcServer := grpc.NewServer(
@@ -54,7 +76,12 @@ func NewServer(cfg config.Config, logger *slog.Logger) (*Server, error) {
 	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 
 	healthpb.RegisterHealthServer(grpcServer, healthServer)
-	notifyv1.RegisterNotificationServiceServer(grpcServer, notifyv1.UnimplementedNotificationServiceServer{})
+
+	notificationServer := notifyv1.NotificationServiceServer(notifyv1.UnimplementedNotificationServiceServer{})
+	if options.notificationService != nil {
+		notificationServer = newNotificationHandler(options.notificationService)
+	}
+	notifyv1.RegisterNotificationServiceServer(grpcServer, notificationServer)
 	notifyv1.RegisterWebhookEndpointServiceServer(grpcServer, notifyv1.UnimplementedWebhookEndpointServiceServer{})
 
 	if cfg.AppEnv == "dev" && cfg.GRPCReflection {

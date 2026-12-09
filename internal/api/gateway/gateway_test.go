@@ -661,3 +661,21 @@ func withReason(code codes.Code, reason string) error {
 	}
 	return withDetails.Err()
 }
+
+func TestRequestIDMiddlewarePropagatesGeneratedID(t *testing.T) {
+	var got string
+	handler := requestIDMiddleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("X-Request-ID")
+	}))
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/notifications", nil)
+	handler.ServeHTTP(rec, req)
+
+	if got == "" {
+		t.Fatal("request header X-Request-ID is empty")
+	}
+	if responseID := rec.Header().Get("X-Request-ID"); responseID != got {
+		t.Fatalf("request header %q != response header %q", got, responseID)
+	}
+}

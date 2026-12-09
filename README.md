@@ -10,7 +10,7 @@ REST gateway передаёт запросы в gRPC. Ошибки REST возв
 
 `/readyz` проверяет только PostgreSQL запросом `SELECT 1` с таймаутом 500 мс и возвращает `503`, если база недоступна; RabbitMQ не проверяется. `/metrics` не смонтирован на публичном порту `:8081` и доступен только на `:9191`.
 
-Бизнес-обработчики REST ещё не реализованы: маршруты `/v1/*` существуют, но соответствующие gRPC-методы возвращают `Unimplemented`.
+`POST /v1/notifications` реализован: создаёт email- или webhook-уведомление и возвращает `202 Accepted` с идентификатором. Остальные методы `NotificationService` (`GetNotification`, `ListNotifications`, `CancelNotification`) и методы управления webhook-endpoint'ами возвращают `Unimplemented`.
 
 При `APP_ENV=dev` и `GRPC_REFLECTION=true` на gRPC-сервере включён reflection.
 
@@ -65,6 +65,24 @@ curl -s http://localhost:9191/metrics
 ```
 
 `/healthz` возвращает `200`, пока процесс жив. `/readyz` возвращает `200` при доступной PostgreSQL и `503` при ошибке подключения к ней. Метрики отдаются только на `:9191`.
+
+## Создание уведомления
+
+`POST /v1/notifications` требует `X-API-Key` и `Idempotency-Key` (заголовок или поле `idempotency_key` в теле). Для email-шаблона `welcome` доступен seed из миграций:
+
+```sh
+curl -i -X POST http://localhost:8081/v1/notifications \
+  -H 'Content-Type: application/json' \
+  -H 'X-API-Key: dev-api-key-change-me-123456' \
+  -H 'Idempotency-Key: welcome-user-1' \
+  -d '{
+    "email": {"address": "user@example.com"},
+    "template": "welcome",
+    "data": {"name": "User"}
+  }'
+```
+
+Ответ — `202 Accepted` с объектом `notification`, включая `id`, канал, статус и данные. Повтор запроса с тем же ключом и тем же телом возвращает тот же `id` без создания нового уведомления. Если ключ совпадает, а тело отличается, возвращается `409 Conflict` с `reason: IDEMPOTENCY_CONFLICT`.
 
 ## Проверка gRPC
 

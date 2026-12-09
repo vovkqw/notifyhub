@@ -32,6 +32,9 @@ func requestIDMiddleware(next http.Handler) http.Handler {
 		}
 
 		w.Header().Set("X-Request-ID", requestID)
+		// Forward the generated ID to gRPC as well; otherwise the gRPC
+		// interceptor generates a second ID for the same request.
+		r.Header.Set("X-Request-ID", requestID)
 		ctx := context.WithValue(r.Context(), requestIDContextKey{}, requestID)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})

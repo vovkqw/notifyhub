@@ -20,7 +20,9 @@ import (
 	"github.com/vovkqw/notifyhub/internal/api"
 	"github.com/vovkqw/notifyhub/internal/api/gateway"
 	"github.com/vovkqw/notifyhub/internal/config"
+	"github.com/vovkqw/notifyhub/internal/notification"
 	"github.com/vovkqw/notifyhub/internal/observability"
+	"github.com/vovkqw/notifyhub/internal/store"
 	"github.com/vovkqw/notifyhub/internal/version"
 )
 
@@ -53,7 +55,10 @@ func run() error {
 		return fmt.Errorf("listen grpc %s: %w", cfg.GRPCAddr, err)
 	}
 
-	apiSrv, err := api.NewServer(cfg, logger)
+	notificationStore := store.NewStore(pool)
+	notificationService := notification.NewService(notificationStore)
+
+	apiSrv, err := api.NewServer(cfg, logger, api.WithNotificationService(notificationService))
 	if err != nil {
 		_ = lis.Close()
 		return fmt.Errorf("create api server: %w", err)
