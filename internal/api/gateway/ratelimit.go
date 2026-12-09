@@ -12,9 +12,9 @@ const (
 	rateLimitCleanupInterval = time.Minute
 )
 
-// keyedRateLimiter keeps one token bucket per API key in process memory.
-// This is intentionally single-instance: with N replicas, each process
-// enforces its own limit, so a shared store is needed for a cluster-wide cap.
+// keyedRateLimiter держит по одному token bucket на API-ключ в памяти процесса.
+// Это осознанно однопроцессная схема: при N репликах каждый процесс считает
+// свой лимит, поэтому для общего лимита на кластер нужен внешний store.
 type keyedRateLimiter struct {
 	mu          sync.Mutex
 	buckets     map[string]*keyedBucket
@@ -37,8 +37,9 @@ func newKeyedRateLimiter(rps float64, burst int) *keyedRateLimiter {
 	}
 }
 
-// allow consumes one token for the given key. The empty key shares a single
-// bucket so unauthenticated callers cannot allocate unlimited limiters.
+// allow тратит один токен для указанного ключа. Пустой ключ использует общий
+// bucket, чтобы неаутентифицированные клиенты не могли создать неограниченное
+// число лимитеров.
 func (l *keyedRateLimiter) allow(key string, now time.Time) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

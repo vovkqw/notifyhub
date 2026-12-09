@@ -1,5 +1,5 @@
-// Package version exposes the build version.
+// Package version хранит версию сборки.
 package version
 
-// Version is replaced at build time through -ldflags.
+// Version подставляется при сборке через -ldflags.
 var Version = "dev"

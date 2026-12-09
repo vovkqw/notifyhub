@@ -11,17 +11,17 @@ import (
 	"github.com/vovkqw/notifyhub/internal/store"
 )
 
-// IdempotencyRepository persists create-request idempotency keys.
+// IdempotencyRepository хранит ключи идемпотентности create-запросов.
 type IdempotencyRepository struct {
 	store *store.Store
 }
 
-// NewIdempotencyRepository builds a repository backed by s.
+// NewIdempotencyRepository собирает репозиторий поверх s.
 func NewIdempotencyRepository(s *store.Store) *IdempotencyRepository {
 	return &IdempotencyRepository{store: s}
 }
 
-// Get returns an idempotency key by value.
+// Get возвращает ключ идемпотентности по значению.
 func (r *IdempotencyRepository) Get(ctx context.Context, key string) (notification.IdempotencyKey, error) {
 	row, err := r.store.Queries().GetIdempotencyKey(ctx, key)
 	if err != nil {
@@ -31,7 +31,7 @@ func (r *IdempotencyRepository) Get(ctx context.Context, key string) (notificati
 	return idempotencyKeyFromStore(row), nil
 }
 
-// Create inserts an idempotency key, reporting duplicates as ErrIdempotencyConflict.
+// Create вставляет ключ идемпотентности, а дубликаты отдаёт как ErrIdempotencyConflict.
 func (r *IdempotencyRepository) Create(ctx context.Context, key string, hash []byte, notificationID uuid.UUID, expiresAt time.Time) (notification.IdempotencyKey, error) {
 	row, err := r.store.Queries().CreateIdempotencyKey(ctx, store.CreateIdempotencyKeyParams{
 		Key:            key,
@@ -46,7 +46,7 @@ func (r *IdempotencyRepository) Create(ctx context.Context, key string, hash []b
 	return idempotencyKeyFromStore(row), nil
 }
 
-// DeleteExpired removes expired keys and returns the number deleted.
+// DeleteExpired удаляет просроченные ключи и возвращает число удалённых.
 func (r *IdempotencyRepository) DeleteExpired(ctx context.Context) (int64, error) {
 	deleted, err := r.store.Queries().DeleteExpiredIdempotencyKeys(ctx)
 	if err != nil {

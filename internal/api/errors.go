@@ -1,5 +1,5 @@
-// Package api implements the gRPC server, its unary interceptors, and the
-// machine-readable error contract exposed to clients.
+// Package api реализует gRPC-сервер, его unary-интерсепторы и машиночитаемый
+// контракт ошибок для клиентов.
 package api
 
 import (
@@ -16,8 +16,8 @@ const (
 	reasonInternal        = "INTERNAL"
 )
 
-// statusError builds a gRPC status carrying a machine-readable ErrorInfo
-// detail. If attaching the detail fails, the plain status is returned.
+// statusError собирает gRPC-статус с машиночитаемой деталью ErrorInfo.
+// Если прикрепить деталь не удалось, возвращается обычный статус.
 func statusError(code codes.Code, reason string) error {
 	st := status.New(code, reason)
 	withDetails, err := st.WithDetails(&errdetails.ErrorInfo{

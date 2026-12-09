@@ -12,63 +12,63 @@ LDFLAGS := -X github.com/vovkqw/notifyhub/internal/version.Version=$(VERSION)
 
 .PHONY: help build test test-race lint fmt proto sqlc migrate-up migrate-down migrate-status migrate-version up down down-v ps e2e bench
 
-help: ## List available targets
+help: ## Показать цели
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
 
-build: ## Build the API and migrate binaries
+build: ## Собрать api и migrate
 	mkdir -p bin
 	$(GO) build -ldflags "$(LDFLAGS)" -o bin/api ./cmd/api
 	$(GO) build -ldflags "$(LDFLAGS)" -o bin/migrate ./cmd/migrate
 
-test: ## Run unit tests
+test: ## Запустить unit-тесты
 	$(GO) test ./...
 
-test-race: ## Run tests with the race detector
+test-race: ## Запустить тесты с race detector
 	$(GO) test -race -count=1 ./...
 
-lint: ## Run golangci-lint
+lint: ## Запустить golangci-lint
 	$(GOLANGCI_LINT) run ./...
 
-fmt: ## Format Go sources
+fmt: ## Форматировать Go
 	$(GO) fmt ./...
 
-proto: ## Lint and generate protobuf code
+proto: ## Проверить и сгенерировать proto
 	PATH="$(GOBIN):$$PATH" $(BUF) lint
 	PATH="$(GOBIN):$$PATH" $(BUF) generate
 
-sqlc: ## Generate database code
+sqlc: ## Сгенерировать код БД
 	$(SQLC) generate
 
-migrate-up: ## Apply database migrations
+migrate-up: ## Применить миграции
 	@test -f .env || { echo "error: .env not found; copy .env.example to .env" >&2; exit 1; }
 	@set -a; . ./.env; set +a; $(GO) run ./cmd/migrate up
 
-migrate-down: ## Roll back all database migrations
+migrate-down: ## Откатить все миграции
 	@test -f .env || { echo "error: .env not found; copy .env.example to .env" >&2; exit 1; }
 	@set -a; . ./.env; set +a; $(GO) run ./cmd/migrate down
 
-migrate-status: ## Show applied database migrations
+migrate-status: ## Показать применённые миграции
 	@test -f .env || { echo "error: .env not found; copy .env.example to .env" >&2; exit 1; }
 	@set -a; . ./.env; set +a; $(GO) run ./cmd/migrate status
 
-migrate-version: ## Show current database migration version
+migrate-version: ## Показать версию миграций
 	@test -f .env || { echo "error: .env not found; copy .env.example to .env" >&2; exit 1; }
 	@set -a; . ./.env; set +a; $(GO) run ./cmd/migrate version
 
-up: ## Start the local stack
+up: ## Поднять локальный стек
 	$(COMPOSE) up -d --wait
 
-down: ## Stop the local stack
+down: ## Остановить локальный стек
 	$(COMPOSE) down
 
-down-v: ## Stop the local stack and delete its volumes
+down-v: ## Остановить локальный стек и удалить volume
 	$(COMPOSE) down -v
 
-ps: ## Show local stack status
+ps: ## Показать статус стека
 	$(COMPOSE) ps
 
-e2e: ## Run end-to-end tests
+e2e: ## Запустить e2e
 	bash scripts/e2e.sh
 
-bench: ## Run load benchmarks
+bench: ## Запустить нагрузочные тесты
 	bash scripts/load.sh

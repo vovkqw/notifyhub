@@ -1,9 +1,9 @@
-// Package migrations embeds the SQL migration files.
+// Package migrations встраивает файлы SQL-миграций.
 package migrations
 
 import "embed"
 
-// FS contains the SQL migrations.
+// FS содержит SQL-миграции.
 //
 //go:embed *.sql
 var FS embed.FS

@@ -22,8 +22,8 @@ func requestIDFromContext(ctx context.Context) string {
 	return requestID
 }
 
-// requestIDMiddleware reuses an incoming X-Request-ID or generates a UUID,
-// stores it in the request context, and echoes it on the response.
+// requestIDMiddleware переиспользует входящий X-Request-ID или генерирует UUID,
+// кладёт его в контекст запроса и возвращает в ответе.
 func requestIDMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestID := r.Header.Get("X-Request-ID")
@@ -32,16 +32,16 @@ func requestIDMiddleware(next http.Handler) http.Handler {
 		}
 
 		w.Header().Set("X-Request-ID", requestID)
-		// Forward the generated ID to gRPC as well; otherwise the gRPC
-		// interceptor generates a second ID for the same request.
+		// Передаём сгенерированный ID и в gRPC, иначе интерсептор gRPC
+		// сгенерирует для того же запроса второй ID.
 		r.Header.Set("X-Request-ID", requestID)
 		ctx := context.WithValue(r.Context(), requestIDContextKey{}, requestID)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
-// loggingMiddleware emits exactly one structured line per HTTP request. It
-// never logs bodies, API keys, email addresses, or metadata.
+// loggingMiddleware пишет ровно одну структурированную строку на HTTP-запрос.
+// Тела, API-ключи, email-адреса и метаданные в лог не попадают.
 func loggingMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
@@ -62,8 +62,8 @@ func loggingMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 	})
 }
 
-// recoveryMiddleware converts panics into problem+json 500 responses and logs
-// only the recovered value's type.
+// recoveryMiddleware превращает паники в ответы problem+json с кодом 500
+// и логирует только тип восстановленного значения.
 func recoveryMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
@@ -84,8 +84,8 @@ func recoveryMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 	})
 }
 
-// bodyLimitMiddleware rejects declared bodies over 1 MiB and caps streamed
-// bodies with http.MaxBytesReader.
+// bodyLimitMiddleware отклоняет объявленные тела больше 1 МиБ и ограничивает
+// потоковые тела через http.MaxBytesReader.
 func bodyLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ContentLength > maxBodyBytes {
@@ -104,8 +104,8 @@ func bodyLimitMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// rateLimitMiddleware limits only /v1/ API traffic. Health, readiness,
-// metrics, and unknown non-API paths are never rate limited.
+// rateLimitMiddleware ограничивает только трафик /v1/. Health, readiness,
+// metrics и неизвестные не-API пути не лимитируются.
 func rateLimitMiddleware(limiter *keyedRateLimiter, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/v1/") {

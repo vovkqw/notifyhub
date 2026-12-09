@@ -12,15 +12,15 @@ import (
 
 const readinessTimeout = 500 * time.Millisecond
 
-// HealthHandler reports process liveness.
+// HealthHandler сообщает, что процесс жив.
 func HealthHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, `{"status":"ok"}`)
 	})
 }
 
-// ReadyHandler reports dependency readiness by pinging PostgreSQL with a
-// 500ms budget.
+// ReadyHandler проверяет готовность зависимостей: пингует PostgreSQL
+// с бюджетом 500 мс.
 func ReadyHandler(pool *pgxpool.Pool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), readinessTimeout)
@@ -35,7 +35,7 @@ func ReadyHandler(pool *pgxpool.Pool) http.Handler {
 	})
 }
 
-// MetricsHandler exposes Prometheus metrics from the default registry.
+// MetricsHandler отдаёт метрики Prometheus из реестра по умолчанию.
 func MetricsHandler() http.Handler {
 	return promhttp.Handler()
 }

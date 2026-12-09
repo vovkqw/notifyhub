@@ -1,4 +1,4 @@
-// Command migrate applies embedded SQL migrations to PostgreSQL.
+// Command migrate применяет встроенные SQL-миграции к PostgreSQL.
 package main
 
 import (
@@ -17,7 +17,7 @@ import (
 
 const (
 	commandTimeout = 30 * time.Second
-	// migrationsDir is relative to migrations.FS, which embeds *.sql at its root.
+	// migrationsDir задаётся относительно migrations.FS, где *.sql лежат в корне.
 	migrationsDir = "."
 )
 
@@ -68,7 +68,7 @@ func run() (err error) {
 	case "up":
 		err = goose.UpContext(ctx, db, migrationsDir)
 	case "down":
-		// "down" is the reset path used by make migrate-down; remove all migrations.
+		// "down" - путь сброса для make migrate-down: откатываем все миграции.
 		err = goose.DownToContext(ctx, db, migrationsDir, 0)
 	case "status":
 		err = goose.StatusContext(ctx, db, migrationsDir)

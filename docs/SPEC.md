@@ -1,8 +1,8 @@
-# NotifyHub — SPEC v1
+# NotifyHub - SPEC v1
 
 | Параметр | Значение |
 |---|---|
-| Сервис | NotifyHub — доставка email и webhook-уведомлений |
+| Сервис | NotifyHub - доставка email и webhook-уведомлений |
 | Версия | 1.0, scope frozen |
 | Модуль | `github.com/vovkqw/notifyhub` |
 | Стек | Go 1.27, gRPC + grpc-gateway, PostgreSQL 17, RabbitMQ 4.1, MailHog, OpenTelemetry + Jaeger, Prometheus + Grafana, Docker Compose |
@@ -44,7 +44,7 @@
 | UC-7 | Retry, DLQ и replay | `GetNotification`; `cmd/replay` | `GET /v1/notifications/{id}`; CLI | `200`; replay переводит в `pending` и создаёт outbox | `401`, `404`, `503`; CLI exit 1 |
 | UC-8 | Управлять webhook-endpoint’ами | `CreateWebhookEndpoint`, `ListWebhookEndpoints`, `DisableWebhookEndpoint` | `POST /v1/webhook-endpoints`, `GET /v1/webhook-endpoints`, `POST /v1/webhook-endpoints/{id}/disable` | `201` при создании, `200` при list/disable | `400`, `401`, `404`, `429`, `503` |
 
-UC-7 не имеет HTTP-маршрута replay: наблюдение идёт через `GetNotification`/`GET`, возврат в работу — только через CLI `cmd/replay`.
+UC-7 не имеет HTTP-маршрута replay: наблюдение идёт через `GetNotification`/`GET`, возврат в работу - только через CLI `cmd/replay`.
 
 ### Коды ошибок
 
@@ -61,13 +61,13 @@ UC-7 не имеет HTTP-маршрута replay: наблюдение идёт
 ### Общие правила API
 
 - `X-API-Key` обязателен для `/v1/*`; `/healthz` и `/readyz` доступны без ключа.
-- `Idempotency-Key` обязателен для create: поле `idempotency_key` или HTTP-заголовок. Если заданы оба и различаются — `400`.
+- `Idempotency-Key` обязателен для create: поле `idempotency_key` или HTTP-заголовок. Если заданы оба и различаются - `400`.
 - `X-Request-ID` опционален, возвращается в ответе и попадает в лог.
-- Ошибки REST — `application/problem+json` с `status`, `detail`, `reason`, `request_id`. gRPC — стандартный code и `ErrorInfo`.
-- Время — UTC, `google.protobuf.Timestamp`; `scheduled_at` дальше 30 дней — `400`.
-- Пагинация — cursor по `(created_at, id)`; `page_size` 1…100, по умолчанию 20.
-- `202` не означает доставку. Статус и попытки — только через `GetNotification`/`GET`.
-- `CancelNotification` — best-effort: если провайдер уже получил запрос, отмена не гарантирует отсутствие доставки.
+- Ошибки REST - `application/problem+json` с `status`, `detail`, `reason`, `request_id`. gRPC - стандартный code и `ErrorInfo`.
+- Время - UTC, `google.protobuf.Timestamp`; `scheduled_at` дальше 30 дней - `400`.
+- Пагинация - cursor по `(created_at, id)`; `page_size` 1…100, по умолчанию 20.
+- `202` не означает доставку. Статус и попытки - только через `GetNotification`/`GET`.
+- `CancelNotification` - best-effort: если провайдер уже получил запрос, отмена не гарантирует отсутствие доставки.
 
 ## 5. Scope
 
@@ -129,8 +129,8 @@ UC-7 не имеет HTTP-маршрута replay: наблюдение идёт
 
 | Из | В | Кто | Условие |
 |---|---|---|---|
-| — | `pending` | API | `scheduled_at <= now() + 1s` |
-| — | `scheduled` | API | `scheduled_at > now() + 1s` |
+| - | `pending` | API | `scheduled_at <= now() + 1s` |
+| - | `scheduled` | API | `scheduled_at > now() + 1s` |
 | `scheduled` | `pending` | relay | outbox-событие опубликовано с confirm |
 | `pending` / `scheduled` | `retrying` | worker | transient error, попытка < 5 |
 | `retrying` | `retrying` | worker | transient error, попытка < 5 |
@@ -140,7 +140,7 @@ UC-7 не имеет HTTP-маршрута replay: наблюдение идёт
 | `pending` / `scheduled` / `retrying` | `canceled` | API | запрос отмены |
 | `failed` / `dead` | `pending` | replay | операторский replay |
 
-`failed` — постоянная ошибка на любой попытке. `dead` — только исчерпание 5 попыток. Оба статуса можно вернуть в работу только через replay. Worker допускает `scheduled` как due: сообщение могло оказаться в очереди до обновления статуса relay-ом. Переходов «из любого в любое» нет: каждый UPDATE содержит `WHERE status IN (...)` и проверяет `RowsAffected`.
+`failed` - постоянная ошибка на любой попытке. `dead` - только исчерпание 5 попыток. Оба статуса можно вернуть в работу только через replay. Worker допускает `scheduled` как due: сообщение могло оказаться в очереди до обновления статуса relay-ом. Переходов «из любого в любое» нет: каждый UPDATE содержит `WHERE status IN (...)` и проверяет `RowsAffected`.
 
 ## 8. Архитектура и потоки
 
@@ -302,22 +302,22 @@ docs/                  SPEC, DECISIONS, RUNBOOK
 | `notify.retry` | `notify.retry.<channel>.<delay>` | `retry` | `retry.<channel>.<delay>` |
 | `notify.dlx` | `notify.dlq.<channel>` | `dlq` | `<channel>` |
 
-`outbox.id` — ключ события; `outbox.message_id` — delivery ID, повторяется в событиях retry/DLQ и не имеет unique. API генерирует `message_id` до INSERT и кладёт его в payload; retry/DLQ переиспользуют его. Relay выбирает exchange по `event_type`.
+`outbox.id` - ключ события; `outbox.message_id` - delivery ID, повторяется в событиях retry/DLQ и не имеет unique. API генерирует `message_id` до INSERT и кладёт его в payload; retry/DLQ переиспользуют его. Relay выбирает exchange по `event_type`.
 
 Сообщение: JSON `{v, message_id, notification_id, channel, attempt, delay}` и headers `x-message-id`, `x-notification-id`, `x-channel`, `x-attempt`, `traceparent`, `x-last-error`. Публикация persistent, mandatory, с confirm. Ack ручной.
 
 ## 11. Гарантии и лимиты
 
 - Доставка at-least-once. Exactly-once внешнему провайдеру не обещается.
-- `message_id` — delivery ID: стабилен через retry; email `Message-ID` и `X-NotifyHub-Delivery` используют его. Replay создаёт новый ID осознанно.
-- Retry и DLQ планируются через outbox: attempt, статус и событие пишутся одной транзакцией; ack — после commit; публикует relay.
+- `message_id` - delivery ID: стабилен через retry; email `Message-ID` и `X-NotifyHub-Delivery` используют его. Replay создаёт новый ID осознанно.
+- Retry и DLQ планируются через outbox: attempt, статус и событие пишутся одной транзакцией; ack - после commit; публикует relay.
 - Create идемпотентен 24 часа: тот же ключ и тело → тот же notification; другой хеш → `409`.
 - 5 попыток: initial + 4 retry; задержки 5s / 30s / 2m / 10m, настраиваются.
 - Webhook: HMAC-SHA256 над `timestamp.body`, timestamp ±5 минут, до 3 редиректов, ответ ≤ 64 КБ, таймаут 10s.
 - Webhook SSRF: private, loopback, link-local и metadata заблокированы; `WEBHOOK_ALLOW_PRIVATE` разрешён только при `APP_ENV=dev`.
 - Email: строгий `text/template` с `missingkey=error`, стабильный `Message-ID`, без HTML.
 - Отмена best-effort; terminal-статусы не перезаписываются.
-- Retention: опубликованный outbox — 7 дней, idempotency — 24 часа, replay audit — 90 дней.
+- Retention: опубликованный outbox - 7 дней, idempotency - 24 часа, replay audit - 90 дней.
 - Rate limit: 100 rps / burst 200 на API-ключ, in-memory на инстанс; для нагрузки поднимается через env.
 
 ## 12. NFR
@@ -343,7 +343,7 @@ docs/                  SPEC, DECISIONS, RUNBOOK
 
 | Компонент | Версия | Зачем | Альтернатива | Почему не она |
 |---|---|---|---|---|
-| Go | 1.27.0 | язык и runtime | нет | — |
+| Go | 1.27.0 | язык и runtime | нет | - |
 | `google.golang.org/grpc` | v1.85.0 | gRPC server/client | connect-go | нужен grpc-gateway и protovalidate |
 | `grpc-gateway/v2` | v2.34.0 | REST из proto | ручной REST | два контракта расходятся |
 | `buf.build/go/protovalidate` | v1.4.1 | валидация из proto | protoc-gen-validate | CEL и единый Buf |
@@ -361,48 +361,48 @@ docs/                  SPEC, DECISIONS, RUNBOOK
 | `golang.org/x/time` | v0.16.0 | rate limit | свой bucket | стандартный limiter |
 | `buf` | v1.47.2 | lint/build proto | protoc | proto-first и lint |
 | `sqlc` | v1.30.0 | typed SQL | sqlx | проверка запросов на генерации |
-| `protoc-gen-go` | v1.36.12 | Go types | нет | — |
-| `protoc-gen-go-grpc` | v1.6.2 | gRPC stubs | нет | — |
-| `protoc-gen-grpc-gateway` | v2.34.0 | REST gateway | нет | — |
-| `protoc-gen-openapiv2` | v2.34.0 | OpenAPI | нет | — |
+| `protoc-gen-go` | v1.36.12 | Go types | нет | - |
+| `protoc-gen-go-grpc` | v1.6.2 | gRPC stubs | нет | - |
+| `protoc-gen-grpc-gateway` | v2.34.0 | REST gateway | нет | - |
+| `protoc-gen-openapiv2` | v2.34.0 | OpenAPI | нет | - |
 | `golangci-lint` | v2.16.0 | lint | vet + staticcheck | один конфиг и CI |
 | `ghz` | v0.121.0 | нагрузка gRPC | свой loadgen | готовые p50/p95/p99 |
 | `grpcurl` | v1.9.4 | health/reflection | REST curl | проверка gRPC-контракта |
 
 ## 14. Проверки v1
 
-- [ ] **UC-1** — `POST /v1/notifications` с email и `Idempotency-Key` → `202`; в PostgreSQL одна `notifications` и одна `outbox` с тем же `notification_id`.
-- [ ] **UC-1** — MailHog показывает письмо; тема и тело из шаблона; `Message-ID` равен delivery ID и не меняется на retry.
-- [ ] **UC-1** — невалидный email, неизвестный шаблон, payload > 32 КБ → `400`; новых строк в БД нет.
-- [ ] **UC-2** — `POST /v1/webhook-endpoints` → `201`; секрет в ответе один раз; в БД только nonce и ciphertext.
-- [ ] **UC-2** — receiver получает `X-NotifyHub-Signature`; HMAC над `timestamp.body` сходится; изменённое тело → `400`.
-- [ ] **UC-2** — URL на `127.0.0.1`, `10.0.0.0/8`, `169.254.169.254`, `[::1]` отклоняется; `WEBHOOK_ALLOW_PRIVATE` работает только при `APP_ENV=dev`.
-- [ ] **UC-3** — `scheduled_at` через 5 минут → `scheduled`; до времени нет publish и доставки; после — `pending`/`delivered`.
-- [ ] **UC-3** — `scheduled_at` больше 30 дней → `400`; время в UTC, без сдвига часового пояса.
-- [ ] **UC-4** — повтор с тем же ключом и телом → тот же ID; новых строк в `notifications`, `outbox`, `idempotency_keys` нет.
-- [ ] **UC-4** — тот же ключ с другим телом → `409 IDEMPOTENCY_CONFLICT`; существующее уведомление не меняется.
-- [ ] **UC-5** — `GET /v1/notifications/{id}` → статус и attempts по возрастанию `attempt_no`; запросов к БД не больше двух.
-- [ ] **UC-5** — `GET /v1/notifications?page_size=10` на 25 строках → 10/10/5 без дублей; битый `page_token` → `400`.
-- [ ] **UC-6** — отмена `pending`/`scheduled` → `canceled`; провайдер не вызывается; повторная отмена → `200`.
-- [ ] **UC-6** — отмена `delivered`/`failed`/`dead` → `412 INVALID_STATE`; несуществующий ID → `404`.
-- [ ] **UC-7** — receiver отвечает `500` → `retrying`, retry-событие в outbox; после рестарта worker relay публикует его в TTL-очередь; после 5 неудач → `dead` и DLQ.
-- [ ] **UC-7** — `cmd/replay --dry-run` не меняет БД и не теряет DLQ-сообщение; без `--limit` не запускается.
-- [ ] **UC-7** — replay `dead` → `pending`, новая outbox-строка, `replay_audit` с old/new `message_id`; доставка проходит.
-- [ ] **UC-8** — 101-й endpoint → `429`; disable идемпотентен; старые уведомления получают понятную ошибку, не `404`.
-- [ ] **UC-1…8** — `/healthz` 200; `/readyz` 503 при остановленной PostgreSQL; `/metrics` не на публичном порту; `notifications_created_total` и `delivery_attempts_total` растут.
-- [ ] **UC-1…8** — один trace в Jaeger от `CreateNotification` до provider; `go test -race ./...`, `make test-integration`, `make e2e` зелёные; 10 одновременных дублей → один вызов провайдера; crash-window описан.
+- [ ] **UC-1** - `POST /v1/notifications` с email и `Idempotency-Key` → `202`; в PostgreSQL одна `notifications` и одна `outbox` с тем же `notification_id`.
+- [ ] **UC-1** - MailHog показывает письмо; тема и тело из шаблона; `Message-ID` равен delivery ID и не меняется на retry.
+- [ ] **UC-1** - невалидный email, неизвестный шаблон, payload > 32 КБ → `400`; новых строк в БД нет.
+- [ ] **UC-2** - `POST /v1/webhook-endpoints` → `201`; секрет в ответе один раз; в БД только nonce и ciphertext.
+- [ ] **UC-2** - receiver получает `X-NotifyHub-Signature`; HMAC над `timestamp.body` сходится; изменённое тело → `400`.
+- [ ] **UC-2** - URL на `127.0.0.1`, `10.0.0.0/8`, `169.254.169.254`, `[::1]` отклоняется; `WEBHOOK_ALLOW_PRIVATE` работает только при `APP_ENV=dev`.
+- [ ] **UC-3** - `scheduled_at` через 5 минут → `scheduled`; до времени нет publish и доставки; после - `pending`/`delivered`.
+- [ ] **UC-3** - `scheduled_at` больше 30 дней → `400`; время в UTC, без сдвига часового пояса.
+- [ ] **UC-4** - повтор с тем же ключом и телом → тот же ID; новых строк в `notifications`, `outbox`, `idempotency_keys` нет.
+- [ ] **UC-4** - тот же ключ с другим телом → `409 IDEMPOTENCY_CONFLICT`; существующее уведомление не меняется.
+- [ ] **UC-5** - `GET /v1/notifications/{id}` → статус и attempts по возрастанию `attempt_no`; запросов к БД не больше двух.
+- [ ] **UC-5** - `GET /v1/notifications?page_size=10` на 25 строках → 10/10/5 без дублей; битый `page_token` → `400`.
+- [ ] **UC-6** - отмена `pending`/`scheduled` → `canceled`; провайдер не вызывается; повторная отмена → `200`.
+- [ ] **UC-6** - отмена `delivered`/`failed`/`dead` → `412 INVALID_STATE`; несуществующий ID → `404`.
+- [ ] **UC-7** - receiver отвечает `500` → `retrying`, retry-событие в outbox; после рестарта worker relay публикует его в TTL-очередь; после 5 неудач → `dead` и DLQ.
+- [ ] **UC-7** - `cmd/replay --dry-run` не меняет БД и не теряет DLQ-сообщение; без `--limit` не запускается.
+- [ ] **UC-7** - replay `dead` → `pending`, новая outbox-строка, `replay_audit` с old/new `message_id`; доставка проходит.
+- [ ] **UC-8** - 101-й endpoint → `429`; disable идемпотентен; старые уведомления получают понятную ошибку, не `404`.
+- [ ] **UC-1…8** - `/healthz` 200; `/readyz` 503 при остановленной PostgreSQL; `/metrics` не на публичном порту; `notifications_created_total` и `delivery_attempts_total` растут.
+- [ ] **UC-1…8** - один trace в Jaeger от `CreateNotification` до provider; `go test -race ./...`, `make test-integration`, `make e2e` зелёные; 10 одновременных дублей → один вызов провайдера; crash-window описан.
 
 ## 15. Допущения
 
 - Один статический API-ключ; ключ длиной не меньше 16 символов.
-- Время в UTC, БД — `timestamptz`; `scheduled_at` не дальше 30 дней.
+- Время в UTC, БД - `timestamptz`; `scheduled_at` не дальше 30 дней.
 - Email только `text/plain`; шаблоны заполняются seed-миграцией.
 - Webhook-endpoint’ы создаются через API; секрет показывается один раз.
-- Локальный запуск — Docker Compose; без Kubernetes и внешнего провайдера.
+- Локальный запуск - Docker Compose; без Kubernetes и внешнего провайдера.
 - At-least-once; получатель webhook дедуплицирует по `X-NotifyHub-Delivery`.
-- `202` — принято в outbox; отмена best-effort.
-- Replay — только CLI, без HTTP-маршрута.
-- Rate limit — in-memory на инстанс; для нагрузочного профиля поднимается через env.
+- `202` - принято в outbox; отмена best-effort.
+- Replay - только CLI, без HTTP-маршрута.
+- Rate limit - in-memory на инстанс; для нагрузочного профиля поднимается через env.
 
 ## 16. Глоссарий
 

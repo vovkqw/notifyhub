@@ -1,4 +1,4 @@
-// Package postgres provides PostgreSQL-backed repository implementations.
+// Package postgres содержит реализации репозиториев поверх PostgreSQL.
 package postgres
 
 import (

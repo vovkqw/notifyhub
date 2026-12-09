@@ -15,17 +15,17 @@ import (
 	"github.com/vovkqw/notifyhub/internal/store"
 )
 
-// NotificationRepository persists notifications and their delivery attempts.
+// NotificationRepository хранит уведомления и их попытки доставки.
 type NotificationRepository struct {
 	store *store.Store
 }
 
-// NewNotificationRepository builds a repository backed by s.
+// NewNotificationRepository собирает репозиторий поверх s.
 func NewNotificationRepository(s *store.Store) *NotificationRepository {
 	return &NotificationRepository{store: s}
 }
 
-// ListFilter narrows and paginates notification list results.
+// ListFilter фильтрует и пагинирует список уведомлений.
 type ListFilter struct {
 	Status          *notification.Status
 	Channel         *notification.Channel
@@ -34,7 +34,7 @@ type ListFilter struct {
 	Limit           int
 }
 
-// Create inserts a notification and returns the stored row.
+// Create вставляет уведомление и возвращает сохранённую строку.
 func (r *NotificationRepository) Create(ctx context.Context, n notification.Notification) (notification.Notification, error) {
 	row, err := r.store.Queries().CreateNotification(ctx, store.CreateNotificationParams{
 		Channel:           string(n.Channel),
@@ -52,7 +52,7 @@ func (r *NotificationRepository) Create(ctx context.Context, n notification.Noti
 	return notificationFromStore(row), nil
 }
 
-// Get returns a notification by ID.
+// Get возвращает уведомление по ID.
 func (r *NotificationRepository) Get(ctx context.Context, id uuid.UUID) (notification.Notification, error) {
 	row, err := r.store.Queries().GetNotification(ctx, toPgUUID(id))
 	if err != nil {
@@ -62,12 +62,12 @@ func (r *NotificationRepository) Get(ctx context.Context, id uuid.UUID) (notific
 	return notificationFromStore(row), nil
 }
 
-// List returns notifications ordered by creation time and ID descending.
+// List возвращает уведомления по убыванию времени создания и ID.
 func (r *NotificationRepository) List(ctx context.Context, filter ListFilter) ([]notification.Notification, error) {
 	params := store.ListNotificationsParams{
 		CursorCreatedAt: toPgTimestamptzPtr(filter.CursorCreatedAt),
 		CursorID:        toPgUUIDPtr(filter.CursorID),
-		PageSize:        int32(filter.Limit), //nolint:gosec // page limits are bounded by callers
+		PageSize:        int32(filter.Limit), //nolint:gosec // границы страниц ограничены вызывающим кодом
 	}
 	if filter.Status != nil {
 		params.Status = pgtype.Text{String: string(*filter.Status), Valid: true}
@@ -89,7 +89,7 @@ func (r *NotificationRepository) List(ctx context.Context, filter ListFilter) ([
 	return result, nil
 }
 
-// Cancel moves a non-terminal notification to canceled.
+// Cancel переводит нетерминальное уведомление в canceled.
 func (r *NotificationRepository) Cancel(ctx context.Context, id uuid.UUID) (notification.Notification, error) {
 	row, err := r.store.Queries().CancelNotification(ctx, toPgUUID(id))
 	switch {
@@ -106,11 +106,12 @@ func (r *NotificationRepository) Cancel(ctx context.Context, id uuid.UUID) (noti
 	}
 }
 
-// UpdateResult persists the latest delivery result for a non-terminal notification.
+// UpdateResult сохраняет последний результат доставки для нетерминального
+// уведомления.
 func (r *NotificationRepository) UpdateResult(ctx context.Context, id uuid.UUID, status notification.Status, attempts int, lastError *string) error {
 	rows, err := r.store.Queries().UpdateNotificationResult(ctx, store.UpdateNotificationResultParams{
 		Status:    string(status),
-		Attempts:  int32(attempts), //nolint:gosec // attempt counts fit the database integer range
+		Attempts:  int32(attempts), //nolint:gosec // число попыток помещается в целое БД
 		LastError: toPgText(lastError),
 		ID:        toPgUUID(id),
 	})
@@ -128,11 +129,11 @@ func (r *NotificationRepository) UpdateResult(ctx context.Context, id uuid.UUID,
 	return fmt.Errorf("update notification %s result: %w", id, notification.ErrInvalidState)
 }
 
-// CreateAttempt records one delivery attempt.
+// CreateAttempt записывает одну попытку доставки.
 func (r *NotificationRepository) CreateAttempt(ctx context.Context, attempt notification.Attempt) (notification.Attempt, error) {
 	row, err := r.store.Queries().CreateNotificationAttempt(ctx, store.CreateNotificationAttemptParams{
 		NotificationID: toPgUUID(attempt.NotificationID),
-		AttemptNo:      int32(attempt.AttemptNo), //nolint:gosec // attempt numbers fit the database integer range
+		AttemptNo:      int32(attempt.AttemptNo), //nolint:gosec // номера попыток помещаются в целое БД
 		Outcome:        string(attempt.Outcome),
 		ProviderStatus: toPgInt4(attempt.ProviderStatus),
 		Error:          toPgText(attempt.Error),
@@ -147,7 +148,7 @@ func (r *NotificationRepository) CreateAttempt(ctx context.Context, attempt noti
 	return attemptFromStore(row), nil
 }
 
-// ListAttempts returns all attempts for a notification ordered by attempt number.
+// ListAttempts возвращает все попытки уведомления по возрастанию номера попытки.
 func (r *NotificationRepository) ListAttempts(ctx context.Context, notificationID uuid.UUID) ([]notification.Attempt, error) {
 	rows, err := r.store.Queries().ListNotificationAttempts(ctx, toPgUUID(notificationID))
 	if err != nil {

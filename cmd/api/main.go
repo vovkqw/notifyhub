@@ -1,4 +1,4 @@
-// Command api runs the NotifyHub API server.
+// Command api запускает API-сервер NotifyHub.
 package main
 
 import (

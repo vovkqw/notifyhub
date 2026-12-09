@@ -1,5 +1,5 @@
-// Package gateway exposes the NotifyHub gRPC services over HTTP using
-// grpc-gateway and wraps them with production middleware.
+// Package gateway публикует gRPC-сервисы NotifyHub по HTTP через grpc-gateway
+// и оборачивает их middleware.
 package gateway
 
 import (
@@ -23,21 +23,21 @@ const (
 	defaultRateBurst = 200
 )
 
-// Gateway owns the HTTP handler and the gRPC client connection used to
-// forward requests to the API server.
+// Gateway владеет HTTP-обработчиком и gRPC-клиентом, через который запросы
+// уходят в API-сервер.
 type Gateway struct {
 	Handler http.Handler
 
 	conn *grpc.ClientConn
 }
 
-// New dials the gRPC endpoint and builds the HTTP gateway.
+// New подключается к gRPC-endpoint и собирает HTTP-шлюз.
 func New(ctx context.Context, grpcEndpoint string, logger *slog.Logger) (*Gateway, error) {
 	return newGateway(ctx, grpcEndpoint, logger, defaultRateRPS, defaultRateBurst)
 }
 
-// newGateway is the shared constructor; tests use it to inject a small rate
-// limit while production keeps the New defaults.
+// newGateway - общий конструктор: тесты через него задают маленький rate limit,
+// а обычный запуск оставляет значения New по умолчанию.
 func newGateway(
 	ctx context.Context,
 	grpcEndpoint string,
@@ -92,7 +92,7 @@ func newGateway(
 	return &Gateway{Handler: handler, conn: conn}, nil
 }
 
-// Close releases the gateway's gRPC client connection.
+// Close закрывает gRPC-соединение шлюза.
 func (g *Gateway) Close() error {
 	if g == nil || g.conn == nil {
 		return nil
@@ -100,8 +100,8 @@ func (g *Gateway) Close() error {
 	return g.conn.Close()
 }
 
-// normalizeEndpoint turns listen-style wildcard addresses into dialable
-// loopback addresses. Other endpoints are returned unchanged.
+// normalizeEndpoint превращает listen-адреса с wildcard в loopback, к которому
+// можно подключиться. Остальные endpoint'ы возвращаются без изменений.
 func normalizeEndpoint(endpoint string) string {
 	host, port, err := net.SplitHostPort(endpoint)
 	if err != nil {
@@ -113,8 +113,8 @@ func normalizeEndpoint(endpoint string) string {
 	return endpoint
 }
 
-// incomingHeaderMatcher forwards only the headers the API understands; all
-// other client headers are dropped before reaching gRPC.
+// incomingHeaderMatcher пропускает только заголовки, которые понимает API;
+// остальные заголовки клиента отбрасываются до вызова gRPC.
 func incomingHeaderMatcher(key string) (string, bool) {
 	switch strings.ToLower(key) {
 	case "x-api-key":
@@ -128,8 +128,8 @@ func incomingHeaderMatcher(key string) (string, bool) {
 	}
 }
 
-// forwardResponseStatus applies the REST status codes for create and cancel
-// responses; all other RPCs keep the gateway default.
+// forwardResponseStatus выставляет REST-коды для ответов create и cancel;
+// остальные RPC сохраняют код шлюза по умолчанию.
 func forwardResponseStatus(_ context.Context, w http.ResponseWriter, msg proto.Message) error {
 	switch msg.(type) {
 	case *notifyv1.CreateNotificationResponse:

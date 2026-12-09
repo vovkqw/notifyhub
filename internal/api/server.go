@@ -18,7 +18,7 @@ import (
 
 const maxRecvMsgSize = 1 << 20
 
-// Server owns the configured gRPC server and its health service.
+// Server владеет настроенным gRPC-сервером и его health-сервисом.
 type Server struct {
 	GRPC   *grpc.Server
 	Health *health.Server
@@ -28,18 +28,19 @@ type serverOptions struct {
 	notificationService *notification.Service
 }
 
-// ServerOption customizes the services registered by NewServer.
+// ServerOption настраивает сервисы, которые регистрирует NewServer.
 type ServerOption func(*serverOptions)
 
-// WithNotificationService registers the notification service handler.
+// WithNotificationService регистрирует обработчик сервиса уведомлений.
 func WithNotificationService(svc *notification.Service) ServerOption {
 	return func(options *serverOptions) {
 		options.notificationService = svc
 	}
 }
 
-// NewServer builds the gRPC server with its interceptor chain and registers
-// the health, notification, webhook endpoint, and optional reflection services.
+// NewServer собирает gRPC-сервер с цепочкой интерсепторов и регистрирует
+// health, сервис уведомлений, сервис webhook endpoint'ов и, если включено,
+// сервис reflection.
 func NewServer(cfg config.Config, logger *slog.Logger, opts ...ServerOption) (*Server, error) {
 	validator, err := protovalidate.New()
 	if err != nil {

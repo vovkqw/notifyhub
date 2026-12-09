@@ -10,17 +10,17 @@ import (
 	"github.com/vovkqw/notifyhub/internal/store"
 )
 
-// WebhookEndpointRepository persists webhook endpoints.
+// WebhookEndpointRepository хранит webhook endpoint'ы.
 type WebhookEndpointRepository struct {
 	store *store.Store
 }
 
-// NewWebhookEndpointRepository builds a repository backed by s.
+// NewWebhookEndpointRepository собирает репозиторий поверх s.
 func NewWebhookEndpointRepository(s *store.Store) *WebhookEndpointRepository {
 	return &WebhookEndpointRepository{store: s}
 }
 
-// Create inserts an endpoint and returns the stored row.
+// Create вставляет endpoint и возвращает сохранённую строку.
 func (r *WebhookEndpointRepository) Create(ctx context.Context, url string, nonce, ciphertext []byte) (notification.WebhookEndpoint, error) {
 	row, err := r.store.Queries().CreateWebhookEndpoint(ctx, store.CreateWebhookEndpointParams{
 		Url:              url,
@@ -34,7 +34,7 @@ func (r *WebhookEndpointRepository) Create(ctx context.Context, url string, nonc
 	return webhookEndpointFromStore(row), nil
 }
 
-// Get returns a webhook endpoint by ID.
+// Get возвращает webhook endpoint по ID.
 func (r *WebhookEndpointRepository) Get(ctx context.Context, id uuid.UUID) (notification.WebhookEndpoint, error) {
 	row, err := r.store.Queries().GetWebhookEndpoint(ctx, toPgUUID(id))
 	if err != nil {
@@ -44,7 +44,7 @@ func (r *WebhookEndpointRepository) Get(ctx context.Context, id uuid.UUID) (noti
 	return webhookEndpointFromStore(row), nil
 }
 
-// List returns all webhook endpoints newest first.
+// List возвращает все webhook endpoint'ы, сначала новые.
 func (r *WebhookEndpointRepository) List(ctx context.Context) ([]notification.WebhookEndpoint, error) {
 	rows, err := r.store.Queries().ListWebhookEndpoints(ctx)
 	if err != nil {
@@ -59,7 +59,7 @@ func (r *WebhookEndpointRepository) List(ctx context.Context) ([]notification.We
 	return result, nil
 }
 
-// Disable marks an endpoint as disabled and returns the stored row.
+// Disable помечает endpoint выключенным и возвращает сохранённую строку.
 func (r *WebhookEndpointRepository) Disable(ctx context.Context, id uuid.UUID) (notification.WebhookEndpoint, error) {
 	row, err := r.store.Queries().DisableWebhookEndpoint(ctx, toPgUUID(id))
 	if err != nil {
@@ -69,7 +69,7 @@ func (r *WebhookEndpointRepository) Disable(ctx context.Context, id uuid.UUID) (
 	return webhookEndpointFromStore(row), nil
 }
 
-// Count returns the number of webhook endpoints.
+// Count возвращает число webhook endpoint'ов.
 func (r *WebhookEndpointRepository) Count(ctx context.Context) (int64, error) {
 	count, err := r.store.Queries().CountWebhookEndpoints(ctx)
 	if err != nil {

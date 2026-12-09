@@ -1,4 +1,4 @@
-// Package store provides access to sqlc queries and database transactions.
+// Package store даёт доступ к запросам sqlc и транзакциям БД.
 package store
 
 import (
@@ -8,13 +8,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Store owns the connection pool and the generated query handle.
+// Store держит пул соединений и сгенерированные запросы.
 type Store struct {
 	pool    *pgxpool.Pool
 	queries *Queries
 }
 
-// NewStore builds a Store around an existing pool.
+// NewStore собирает Store вокруг готового пула.
 func NewStore(pool *pgxpool.Pool) *Store {
 	return &Store{
 		pool:    pool,
@@ -22,12 +22,12 @@ func NewStore(pool *pgxpool.Pool) *Store {
 	}
 }
 
-// Queries returns the non-transactional query handle.
+// Queries возвращает запросы без транзакции.
 func (s *Store) Queries() *Queries {
 	return s.queries
 }
 
-// WithTx runs fn in a transaction and commits only when fn succeeds.
+// WithTx выполняет fn в транзакции и коммитит только при успехе.
 func (s *Store) WithTx(ctx context.Context, fn func(q *Queries) error) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {

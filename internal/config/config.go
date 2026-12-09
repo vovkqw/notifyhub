@@ -1,4 +1,4 @@
-// Package config loads and validates process configuration from the environment.
+// Package config загружает и валидирует конфигурацию процесса из окружения.
 package config
 
 import (
@@ -29,7 +29,7 @@ const (
 	defaultShutdownTimeout = 15 * time.Second
 )
 
-// Config is the validated runtime configuration.
+// Config описывает проверенную конфигурацию времени выполнения.
 type Config struct {
 	AppEnv               string
 	APIKey               string
@@ -56,8 +56,8 @@ type Config struct {
 	LogAddSource         bool
 }
 
-// Load reads configuration from the environment. All validation errors are
-// collected and returned together.
+// Load читает конфигурацию из окружения. Все ошибки валидации собираются
+// и возвращаются вместе.
 func Load() (Config, error) {
 	var (
 		cfg  Config
@@ -195,8 +195,8 @@ func requiredURL(name string, schemes ...string) (string, error) {
 	return "", fmt.Errorf("%s: scheme must be one of: %s", name, strings.Join(schemes, ", "))
 }
 
-// withoutURL drops the *url.Error wrapper because its message repeats the raw
-// URL, which can contain credentials.
+// withoutURL снимает обёртку *url.Error: её сообщение повторяет исходный
+// URL, в котором могут быть учётные данные.
 func withoutURL(err error) error {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) && urlErr.Err != nil {

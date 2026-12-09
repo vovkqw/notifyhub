@@ -1,4 +1,5 @@
-// Package observability provides structured logging and will host tracing and metrics.
+// Package observability даёт структурированное логирование; здесь же появятся
+// трассировка и метрики.
 package observability
 
 import (
@@ -9,15 +10,15 @@ import (
 	"strings"
 )
 
-// New returns a JSON logger writing to stdout.
+// New возвращает JSON-логгер, который пишет в stdout.
 func New(level, service, version string) *slog.Logger {
 	return NewWithWriter(os.Stdout, level, service, version, false)
 }
 
-// NewWithWriter builds a JSON logger writing to w. It exists so tests can
-// capture output without touching global state.
+// NewWithWriter собирает JSON-логгер, который пишет в w. Нужен, чтобы тесты
+// перехватывали вывод, не трогая глобальное состояние.
 func NewWithWriter(w io.Writer, level, service, version string, addSource bool) *slog.Logger {
-	// A LevelVar keeps the level reconfigurable after the handler is built.
+	// LevelVar позволяет менять уровень уже после сборки обработчика.
 	lv := new(slog.LevelVar)
 	lv.Set(parseLevel(level))
 

@@ -10,17 +10,17 @@ import (
 	"github.com/vovkqw/notifyhub/internal/store"
 )
 
-// OutboxRepository persists events for the outbox relay.
+// OutboxRepository хранит события для outbox relay.
 type OutboxRepository struct {
 	store *store.Store
 }
 
-// NewOutboxRepository builds a repository backed by s.
+// NewOutboxRepository собирает репозиторий поверх s.
 func NewOutboxRepository(s *store.Store) *OutboxRepository {
 	return &OutboxRepository{store: s}
 }
 
-// Create inserts an outbox event and returns the stored row.
+// Create вставляет событие outbox и возвращает сохранённую строку.
 func (r *OutboxRepository) Create(ctx context.Context, event notification.OutboxEvent) (notification.OutboxEvent, error) {
 	row, err := r.store.Queries().CreateOutboxEvent(ctx, store.CreateOutboxEventParams{
 		MessageID:     toPgUUID(event.MessageID),
@@ -38,11 +38,11 @@ func (r *OutboxRepository) Create(ctx context.Context, event notification.Outbox
 	return outboxEventFromStore(row), nil
 }
 
-// LockDue claims due events with FOR UPDATE SKIP LOCKED. q must be the
-// transaction handle passed by Store.WithTx so the locks last until that
-// transaction commits.
+// LockDue захватывает готовые события через FOR UPDATE SKIP LOCKED. q должен
+// быть транзакционным handle из Store.WithTx, чтобы блокировки держались
+// до коммита этой транзакции.
 func (r *OutboxRepository) LockDue(ctx context.Context, q *store.Queries, limit int) ([]notification.OutboxEvent, error) {
-	rows, err := q.LockDueOutbox(ctx, int32(limit)) //nolint:gosec // batch sizes fit the database integer range
+	rows, err := q.LockDueOutbox(ctx, int32(limit)) //nolint:gosec // размеры пачек помещаются в целое БД
 	if err != nil {
 		return nil, fmt.Errorf("lock due outbox events: %w", mapError(err))
 	}
@@ -55,7 +55,7 @@ func (r *OutboxRepository) LockDue(ctx context.Context, q *store.Queries, limit 
 	return result, nil
 }
 
-// MarkPublished records a successful publication.
+// MarkPublished фиксирует успешную публикацию.
 func (r *OutboxRepository) MarkPublished(ctx context.Context, id int64) error {
 	rows, err := r.store.Queries().MarkOutboxPublished(ctx, id)
 	if err != nil {
@@ -68,7 +68,7 @@ func (r *OutboxRepository) MarkPublished(ctx context.Context, id int64) error {
 	return nil
 }
 
-// MarkFailed records a failed publication and schedules a retry.
+// MarkFailed фиксирует неудачную публикацию и планирует retry.
 func (r *OutboxRepository) MarkFailed(ctx context.Context, id int64, lastError string, availableAt time.Time) error {
 	rows, err := r.store.Queries().MarkOutboxFailed(ctx, store.MarkOutboxFailedParams{
 		LastError:   toPgText(&lastError),
@@ -85,7 +85,7 @@ func (r *OutboxRepository) MarkFailed(ctx context.Context, id int64, lastError s
 	return nil
 }
 
-// DeletePublishedBefore removes published events older than before.
+// DeletePublishedBefore удаляет опубликованные события старше before.
 func (r *OutboxRepository) DeletePublishedBefore(ctx context.Context, before time.Time) (int64, error) {
 	deleted, err := r.store.Queries().DeletePublishedOutboxBefore(ctx, toPgTimestamptz(before))
 	if err != nil {

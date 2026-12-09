@@ -16,8 +16,8 @@ import (
 
 const problemTypeBase = "https://notifyhub.dev/errors/"
 
-// problem is the machine-readable error envelope returned for every gateway
-// failure, including routing, middleware, and gRPC errors.
+// problem описывает машиночитаемый конверт ошибки для любого сбоя шлюза,
+// включая ошибки маршрутизации, middleware и gRPC.
 type problem struct {
 	Type      string `json:"type"`
 	Title     string `json:"title"`
@@ -27,7 +27,7 @@ type problem struct {
 	RequestID string `json:"request_id"`
 }
 
-// problemErrorHandler converts gRPC status errors into problem+json.
+// problemErrorHandler преобразует gRPC-статусы в problem+json.
 func problemErrorHandler(
 	ctx context.Context,
 	_ *runtime.ServeMux,
@@ -52,8 +52,8 @@ func problemErrorHandler(
 	writeProblem(ctx, w, httpStatus, errorInfoReason(st), http.StatusText(httpStatus), st.Message())
 }
 
-// problemRoutingErrorHandler converts grpc-gateway routing failures (bad
-// path, unknown path, wrong method) into the same problem+json envelope.
+// problemRoutingErrorHandler превращает ошибки маршрутизации grpc-gateway
+// (битый путь, неизвестный путь, неверный метод) в тот же конверт problem+json.
 func problemRoutingErrorHandler(
 	ctx context.Context,
 	_ *runtime.ServeMux,
@@ -143,8 +143,8 @@ func httpStatusFromGRPCCode(code codes.Code) int {
 	}
 }
 
-// errorInfoReason prefers the machine-readable reason attached by the gRPC
-// service and falls back to the uppercase gRPC code name.
+// errorInfoReason предпочитает машиночитаемую причину, прикреплённую
+// gRPC-сервисом, иначе берёт имя gRPC-кода в верхнем регистре.
 func errorInfoReason(st *status.Status) string {
 	for _, detail := range st.Details() {
 		if info, ok := detail.(*errdetails.ErrorInfo); ok && info.GetReason() != "" {

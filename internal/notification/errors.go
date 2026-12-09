@@ -2,7 +2,7 @@ package notification
 
 import "errors"
 
-// Domain errors returned by services and repositories.
+// Ошибки домена, которые возвращают сервисы и репозитории.
 var (
 	ErrNotFound            = errors.New("not found")
 	ErrConflict            = errors.New("conflict")

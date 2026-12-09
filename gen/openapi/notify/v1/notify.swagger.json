@@ -39,7 +39,7 @@
         "parameters": [
           {
             "name": "pageSize",
-            "description": "0 means the default page size (20).",
+            "description": "0 - размер страницы по умолчанию (20).",
             "in": "query",
             "required": false,
             "type": "integer",
@@ -53,7 +53,7 @@
           },
           {
             "name": "channel",
-            "description": "0 means no filter.",
+            "description": "0 - без фильтра.",
             "in": "query",
             "required": false,
             "type": "string",
@@ -344,7 +344,7 @@
       "properties": {
         "idempotencyKey": {
           "type": "string",
-          "description": "Empty allowed for REST header-only requests; the service validates 8..128 after merging the header."
+          "description": "В REST ключ можно передать только заголовком, поле останется пустым; после merge сервис проверит 8..128."
         },
         "email": {
           "$ref": "#/definitions/v1EmailTarget"

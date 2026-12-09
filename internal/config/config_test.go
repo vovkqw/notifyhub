@@ -15,12 +15,12 @@ func testWebhookSecret() string {
 	return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x2a}, 32))
 }
 
-// setEnv sets every variable Load reads so the host environment cannot leak
-// values into a test. t.Setenv restores the environment after each test.
+// setEnv задаёт все переменные, которые читает Load, чтобы окружение хоста
+// не протекало в тест. t.Setenv восстанавливает окружение после каждого теста.
 func setEnv(t *testing.T, overrides map[string]string) {
 	t.Helper()
 
-	env := map[string]string{ //nolint:gosec // test-only credentials
+	env := map[string]string{ //nolint:gosec // только тестовые креды
 		"APP_ENV":                     "staging",
 		"API_KEY":                     testAPIKey,
 		"HTTP_ADDR":                   "",
@@ -54,7 +54,7 @@ func setEnv(t *testing.T, overrides map[string]string) {
 
 func TestLoadValid(t *testing.T) {
 	secret := bytes.Repeat([]byte{0x11}, 32)
-	setEnv(t, map[string]string{ //nolint:gosec // test-only credentials
+	setEnv(t, map[string]string{ //nolint:gosec // только тестовые креды
 		"APP_ENV":                     "staging",
 		"API_KEY":                     "abcdefghijklmnopqrstuvwx",
 		"HTTP_ADDR":                   "127.0.0.1:18080",
@@ -102,10 +102,10 @@ func TestLoadValid(t *testing.T) {
 	if cfg.MetricsAddr != "127.0.0.1:19091" {
 		t.Errorf("MetricsAddr = %q, want %q", cfg.MetricsAddr, "127.0.0.1:19091")
 	}
-	if cfg.DatabaseURL != "postgresql://app:secret@db.example.com:5432/notifyhub?sslmode=require" { //nolint:gosec // test-only credential
+	if cfg.DatabaseURL != "postgresql://app:secret@db.example.com:5432/notifyhub?sslmode=require" { //nolint:gosec // только тестовые креды
 		t.Errorf("DatabaseURL = %q, want configured value", cfg.DatabaseURL)
 	}
-	if cfg.RabbitMQURL != "amqps://app:secret@mq.example.com:5671/notify" { //nolint:gosec // test-only credential
+	if cfg.RabbitMQURL != "amqps://app:secret@mq.example.com:5671/notify" { //nolint:gosec // только тестовые креды
 		t.Errorf("RabbitMQURL = %q, want configured value", cfg.RabbitMQURL)
 	}
 	if cfg.SMTPAddr != "smtp.example.com:587" {
@@ -397,7 +397,7 @@ func TestLoadInvalidURLScheme(t *testing.T) {
 	}{
 		{
 			name: "database",
-			env:  map[string]string{"DATABASE_URL": "mysql://user:pass@localhost:3306/notifyhub"}, //nolint:gosec // test-only credential
+			env:  map[string]string{"DATABASE_URL": "mysql://user:pass@localhost:3306/notifyhub"}, //nolint:gosec // только тестовые креды
 			want: "DATABASE_URL",
 		},
 		{

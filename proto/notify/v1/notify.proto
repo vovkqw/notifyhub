@@ -48,7 +48,7 @@ service WebhookEndpointService {
 }
 
 message CreateNotificationRequest {
-  // Empty allowed for REST header-only requests; the service validates 8..128 after merging the header.
+  // В REST ключ можно передать только заголовком, поле останется пустым; после merge сервис проверит 8..128.
   string idempotency_key = 1 [(buf.validate.field).string = {
     min_len: 8
     max_len: 128
@@ -79,13 +79,13 @@ message GetNotificationResponse {
 }
 
 message ListNotificationsRequest {
-  // 0 means the default page size (20).
+  // 0 - размер страницы по умолчанию (20).
   int32 page_size = 1 [(buf.validate.field).int32 = {
     gte: 0
     lte: 100
   }];
   string page_token = 2;
-  // 0 means no filter.
+  // 0 - без фильтра.
   Channel channel = 3 [(buf.validate.field).enum.defined_only = true];
   Status status = 4 [(buf.validate.field).enum.defined_only = true];
 }

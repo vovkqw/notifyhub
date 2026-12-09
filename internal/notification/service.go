@@ -30,7 +30,7 @@ const (
 	uniqueViolationCode     = "23505"
 )
 
-// CreateInput is the validated domain input for creating a notification.
+// CreateInput - проверенный входной объект домена для создания уведомления.
 type CreateInput struct {
 	IdempotencyKey    string
 	Email             *string
@@ -40,21 +40,21 @@ type CreateInput struct {
 	ScheduledAt       *time.Time
 }
 
-// Service implements notification creation and its idempotency contract.
+// Service реализует создание уведомлений и правила идемпотентности.
 type Service struct {
 	store *store.Store
 	now   func() time.Time
 }
 
-// NewService builds a Service backed by s.
+// NewService собирает Service поверх s.
 func NewService(s *store.Store) *Service {
 	return &Service{store: s, now: time.Now}
 }
 
-// Create validates the request, resolves its target, and atomically stores the
-// notification, its idempotency key, and the initial delivery outbox event.
-// A repeated key with the same request returns the original notification; the
-// same key with a different request reports ErrIdempotencyConflict.
+// Create валидирует запрос, определяет target и атомарно сохраняет уведомление,
+// его idempotency key и первое outbox-событие delivery.
+// Повтор ключа с тем же запросом возвращает исходное уведомление; тот же ключ
+// с другим запросом даёт ErrIdempotencyConflict.
 func (s *Service) Create(ctx context.Context, in CreateInput) (Notification, error) {
 	now := s.now().UTC()
 
@@ -86,8 +86,8 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Notification, err
 		}
 		created = row
 
-		// CreateNotification assigns the row UUID through gen_random_uuid();
-		// the key and outbox rows must reference that exact ID.
+		// CreateNotification генерирует UUID строки через gen_random_uuid();
+		// ключ и записи outbox должны ссылаться именно на этот ID.
 		notificationID := uuidFromPg(row.ID)
 
 		if _, err := q.CreateIdempotencyKey(ctx, store.CreateIdempotencyKeyParams{
@@ -131,7 +131,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Notification, err
 	return notificationFromStore(created), nil
 }
 
-// createPlan is the validated, normalized form of a CreateInput.
+// createPlan описывает проверенную и нормализованную форму CreateInput.
 type createPlan struct {
 	channel           Channel
 	email             *string
@@ -236,8 +236,8 @@ func buildCreatePlan(in CreateInput, now time.Time) (createPlan, error) {
 	return plan, nil
 }
 
-// validateTarget verifies that the email template or webhook endpoint exists
-// and that the webhook endpoint is enabled before any rows are written.
+// validateTarget проверяет, что шаблон email или webhook endpoint существует
+// и что webhook endpoint включён, ещё до записи строк.
 func (s *Service) validateTarget(ctx context.Context, plan createPlan) error {
 	if plan.channel == ChannelEmail {
 		if _, err := s.store.Queries().GetTemplate(ctx, *plan.templateSlug); err != nil {
@@ -264,9 +264,9 @@ func (s *Service) validateTarget(ctx context.Context, plan createPlan) error {
 	}
 }
 
-// resolveCreateError turns a duplicate idempotency key into either the original
-// notification or ErrIdempotencyConflict. WithTx has already rolled back the
-// failed insert, so the existing key and notification are read outside it.
+// resolveCreateError превращает дубликат ключа идемпотентности в исходное
+// уведомление или ErrIdempotencyConflict. WithTx уже откатил неудачную вставку,
+// поэтому idempotency key и уведомление читаются вне транзакции.
 func (s *Service) resolveCreateError(ctx context.Context, key string, requestHash []byte, cause error) (Notification, error) {
 	if !isUniqueViolation(cause) {
 		return Notification{}, fmt.Errorf("create notification: %w", cause)
@@ -274,7 +274,7 @@ func (s *Service) resolveCreateError(ctx context.Context, key string, requestHas
 
 	existing, err := s.store.Queries().GetIdempotencyKey(ctx, key)
 	if errors.Is(err, pgx.ErrNoRows) {
-		// The violation came from something other than the idempotency key.
+		// Нарушение пришло не от ключа идемпотентности.
 		return Notification{}, fmt.Errorf("create notification: %w", cause)
 	}
 	if err != nil {
@@ -293,8 +293,9 @@ func (s *Service) resolveCreateError(ctx context.Context, key string, requestHas
 	return notificationFromStore(row), nil
 }
 
-// canonicalRequest is the deterministic serialized form hashed for idempotency.
-// encoding/json sorts map keys and the struct fields have fixed order.
+// canonicalRequest описывает детерминированную сериализованную форму для хеша
+// идемпотентности. encoding/json сортирует ключи map, а поля структуры идут
+// в фиксированном порядке.
 type canonicalRequest struct {
 	Channel     Channel        `json:"channel"`
 	Target      string         `json:"target"`
@@ -303,9 +304,9 @@ type canonicalRequest struct {
 	ScheduledAt string         `json:"scheduled_at,omitempty"`
 }
 
-// canonicalHash hashes only request content, excluding the idempotency key.
-// An omitted scheduled_at stays omitted rather than being replaced by now, so
-// explicit and default scheduling produce distinct hashes.
+// canonicalHash хеширует только содержимое запроса, без ключа идемпотентности.
+// Если scheduled_at не передан, он остаётся пустым, а не заменяется на now,
+// поэтому явное и дефолтное планирование дают разные хеши.
 func canonicalHash(channel Channel, target, template string, data map[string]any, scheduledAt *time.Time) ([]byte, error) {
 	if data == nil {
 		data = map[string]any{}
@@ -331,7 +332,7 @@ func canonicalHash(channel Channel, target, template string, data map[string]any
 	return hash[:], nil
 }
 
-// deliveryPayload is the initial outbox message body.
+// deliveryPayload описывает тело первого сообщения outbox.
 type deliveryPayload struct {
 	Version        int       `json:"v"`
 	MessageID      uuid.UUID `json:"message_id"`

@@ -8,17 +8,17 @@ import (
 	"github.com/vovkqw/notifyhub/internal/store"
 )
 
-// TemplateRepository reads notification templates.
+// TemplateRepository читает шаблоны уведомлений.
 type TemplateRepository struct {
 	store *store.Store
 }
 
-// NewTemplateRepository builds a repository backed by s.
+// NewTemplateRepository собирает репозиторий поверх s.
 func NewTemplateRepository(s *store.Store) *TemplateRepository {
 	return &TemplateRepository{store: s}
 }
 
-// Get returns a template by slug.
+// Get возвращает шаблон по slug.
 func (r *TemplateRepository) Get(ctx context.Context, slug string) (notification.Template, error) {
 	row, err := r.store.Queries().GetTemplate(ctx, slug)
 	if err != nil {

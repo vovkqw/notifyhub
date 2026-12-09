@@ -87,10 +87,10 @@ CREATE TABLE notification_attempts (
 
 CREATE TABLE outbox (
     id bigserial PRIMARY KEY,
-    -- message_id is the stable delivery ID, not a unique event ID. Retry and
-    -- DLQ events for the same delivery deliberately reuse it, so it must not
-    -- have a UNIQUE constraint and must never be defaulted: every insert
-    -- supplies the delivery ID explicitly. outbox.id identifies the event.
+    -- message_id - это стабильный delivery ID, а не уникальный ID события.
+    -- Retry и DLQ события одной доставки специально используют его же,
+    -- поэтому UNIQUE здесь не нужен, а default опасен: ID всегда передаётся
+    -- явно при вставке. Событие идентифицирует outbox.id.
     message_id uuid NOT NULL,
     aggregate_type text NOT NULL,
     aggregate_id uuid NOT NULL,

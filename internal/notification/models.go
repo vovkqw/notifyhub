@@ -1,4 +1,4 @@
-// Package notification defines delivery domain models and their states.
+// Package notification описывает доменные модели доставки и их состояния.
 package notification
 
 import (
@@ -8,16 +8,16 @@ import (
 	"github.com/google/uuid"
 )
 
-// Channel is a delivery transport.
+// Channel - транспорт доставки.
 type Channel string
 
-// Supported channels.
+// Поддерживаемые каналы.
 const (
 	ChannelEmail   Channel = "email"
 	ChannelWebhook Channel = "webhook"
 )
 
-// Valid reports whether the channel is supported.
+// Valid сообщает, поддерживается ли канал.
 func (c Channel) Valid() bool {
 	switch c {
 	case ChannelEmail, ChannelWebhook:
@@ -27,10 +27,10 @@ func (c Channel) Valid() bool {
 	}
 }
 
-// Status is the lifecycle state of a notification.
+// Status - состояние уведомления в жизненном цикле.
 type Status string
 
-// Notification lifecycle states.
+// Статусы жизненного цикла уведомления.
 const (
 	StatusPending   Status = "pending"
 	StatusScheduled Status = "scheduled"
@@ -41,7 +41,7 @@ const (
 	StatusCanceled  Status = "canceled"
 )
 
-// Valid reports whether the status is known.
+// Valid сообщает, известен ли статус.
 func (s Status) Valid() bool {
 	switch s {
 	case StatusPending, StatusScheduled, StatusRetrying, StatusDelivered, StatusFailed, StatusDead, StatusCanceled:
@@ -51,7 +51,7 @@ func (s Status) Valid() bool {
 	}
 }
 
-// Terminal reports whether the status can no longer transition.
+// Terminal сообщает, что статус больше не может измениться.
 func (s Status) Terminal() bool {
 	switch s {
 	case StatusDelivered, StatusFailed, StatusDead, StatusCanceled:
@@ -61,10 +61,10 @@ func (s Status) Terminal() bool {
 	}
 }
 
-// Outcome is the result of a single delivery attempt.
+// Outcome - результат одной попытки доставки.
 type Outcome string
 
-// Delivery attempt outcomes.
+// Исходы попыток доставки.
 const (
 	OutcomeSuccess        Outcome = "success"
 	OutcomeTransientError Outcome = "transient_error"
@@ -72,7 +72,7 @@ const (
 	OutcomeCanceled       Outcome = "canceled"
 )
 
-// Valid reports whether the outcome is known.
+// Valid сообщает, известен ли исход.
 func (o Outcome) Valid() bool {
 	switch o {
 	case OutcomeSuccess, OutcomeTransientError, OutcomePermanentError, OutcomeCanceled:
@@ -82,7 +82,7 @@ func (o Outcome) Valid() bool {
 	}
 }
 
-// Notification is a queued email or webhook delivery.
+// Notification - поставленная в очередь доставка email или webhook.
 type Notification struct {
 	ID                uuid.UUID
 	Channel           Channel
@@ -100,7 +100,7 @@ type Notification struct {
 	UpdatedAt         time.Time
 }
 
-// Attempt is one delivery try for a notification.
+// Attempt - одна попытка доставки уведомления.
 type Attempt struct {
 	ID             int64
 	NotificationID uuid.UUID
@@ -113,7 +113,7 @@ type Attempt struct {
 	FinishedAt     *time.Time
 }
 
-// WebhookEndpoint is a webhook destination and its encrypted signing secret.
+// WebhookEndpoint - webhook-адрес и его зашифрованный секрет подписи.
 type WebhookEndpoint struct {
 	ID               uuid.UUID
 	URL              string
@@ -124,7 +124,7 @@ type WebhookEndpoint struct {
 	UpdatedAt        time.Time
 }
 
-// Template is a named email body.
+// Template - именованный шаблон письма.
 type Template struct {
 	Slug      string
 	Channel   string
@@ -134,7 +134,7 @@ type Template struct {
 	UpdatedAt time.Time
 }
 
-// OutboxEvent is a pending broker publication.
+// OutboxEvent - ожидающая публикации запись outbox.
 type OutboxEvent struct {
 	ID            int64
 	MessageID     uuid.UUID
@@ -150,7 +150,7 @@ type OutboxEvent struct {
 	CreatedAt     time.Time
 }
 
-// IdempotencyKey records a create request hash for replay detection.
+// IdempotencyKey хранит хеш create-запроса для обнаружения повторов.
 type IdempotencyKey struct {
 	Key            string
 	RequestHash    []byte

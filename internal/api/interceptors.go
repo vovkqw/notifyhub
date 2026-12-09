@@ -46,8 +46,8 @@ func incomingMetadataValue(ctx context.Context, key string) string {
 	return values[0]
 }
 
-// recoveryInterceptor recovers panics from downstream interceptors and
-// handlers, logs them without request contents, and returns Internal.
+// recoveryInterceptor перехватывает паники из нижележащих интерсепторов и
+// обработчиков, логирует их без содержимого запроса и возвращает Internal.
 func recoveryInterceptor(logger *slog.Logger) grpc.UnaryServerInterceptor {
 	return func(
 		ctx context.Context,
@@ -70,8 +70,8 @@ func recoveryInterceptor(logger *slog.Logger) grpc.UnaryServerInterceptor {
 	}
 }
 
-// requestIDInterceptor propagates x-request-id from incoming metadata,
-// generating a UUID when it is absent, and echoes it in the response headers.
+// requestIDInterceptor прокидывает x-request-id из входящих метаданных,
+// генерируя UUID при его отсутствии, и возвращает его в заголовках ответа.
 func requestIDInterceptor() grpc.UnaryServerInterceptor {
 	return func(
 		ctx context.Context,
@@ -89,8 +89,8 @@ func requestIDInterceptor() grpc.UnaryServerInterceptor {
 	}
 }
 
-// loggingInterceptor logs request metadata after the handler completes. It
-// never logs request payloads, emails, or incoming metadata.
+// loggingInterceptor логирует метаданные запроса после завершения обработчика.
+// Тела запросов, email и входящие метаданные в лог не попадают.
 func loggingInterceptor(logger *slog.Logger) grpc.UnaryServerInterceptor {
 	return func(
 		ctx context.Context,
@@ -110,8 +110,8 @@ func loggingInterceptor(logger *slog.Logger) grpc.UnaryServerInterceptor {
 	}
 }
 
-// authInterceptor enforces x-api-key for every method except health and
-// reflection, which must remain reachable without credentials.
+// authInterceptor требует x-api-key для всех методов, кроме health и
+// reflection: они должны оставаться доступными без учётных данных.
 func authInterceptor(apiKey string) grpc.UnaryServerInterceptor {
 	return func(
 		ctx context.Context,
@@ -138,8 +138,8 @@ func isPublicMethod(fullMethod string) bool {
 		strings.HasPrefix(fullMethod, reflectionV1AlphaPrefix)
 }
 
-// idempotencyInterceptor merges the idempotency-key header into
-// CreateNotificationRequest before validation runs.
+// idempotencyInterceptor подмешивает заголовок idempotency-key в
+// CreateNotificationRequest до запуска валидации.
 func idempotencyInterceptor() grpc.UnaryServerInterceptor {
 	return func(
 		ctx context.Context,
@@ -167,8 +167,8 @@ func idempotencyInterceptor() grpc.UnaryServerInterceptor {
 	}
 }
 
-// validationInterceptor validates every request against its protobuf
-// annotations after idempotency merging has completed.
+// validationInterceptor проверяет каждый запрос по его protobuf-аннотациям
+// после того, как отработал idempotencyInterceptor.
 func validationInterceptor(validator protovalidate.Validator) grpc.UnaryServerInterceptor {
 	return func(
 		ctx context.Context,

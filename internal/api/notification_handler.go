@@ -23,9 +23,9 @@ const (
 	reasonInvalidState        = "INVALID_STATE"
 )
 
-// notificationHandler implements the notification gRPC service methods that
-// are backed by the notification service. Unimplemented methods fall through
-// to the embedded implementation.
+// notificationHandler реализует методы gRPC-сервиса уведомлений, которые
+// опираются на сервис уведомлений. Не реализованные методы уходят
+// в встроенную заглушку.
 type notificationHandler struct {
 	notifyv1.UnimplementedNotificationServiceServer
 
@@ -36,8 +36,8 @@ func newNotificationHandler(svc *notification.Service) *notificationHandler {
 	return &notificationHandler{svc: svc}
 }
 
-// CreateNotification maps the request to the domain input and delegates all
-// validation and persistence to the notification service.
+// CreateNotification превращает запрос во входную модель домена, а всю
+// валидацию и сохранение отдаёт сервису уведомлений.
 func (h *notificationHandler) CreateNotification(
 	ctx context.Context,
 	req *notifyv1.CreateNotificationRequest,
@@ -87,8 +87,8 @@ func (h *notificationHandler) CreateNotification(
 	return &notifyv1.CreateNotificationResponse{Notification: message}, nil
 }
 
-// notificationStatusError maps domain errors to the public gRPC error
-// contract.
+// notificationStatusError отображает ошибки домена в публичный контракт
+// gRPC-ошибок.
 func notificationStatusError(err error) error {
 	switch {
 	case errors.Is(err, notification.ErrTemplateNotFound),
@@ -123,7 +123,7 @@ func notificationToProto(n notification.Notification) (*notifyv1.Notification, e
 		Template:     stringValue(n.TemplateSlug),
 		Data:         data,
 		ScheduledAt:  timestampOrNil(n.ScheduledAt),
-		AttemptCount: int32(n.Attempts), //nolint:gosec // attempt counts fit the proto integer range
+		AttemptCount: int32(n.Attempts), //nolint:gosec // число попыток помещается в диапазон proto-целого
 		LastError:    stringValue(n.LastError),
 		CreatedAt:    timestampOrNil(n.CreatedAt),
 		UpdatedAt:    timestampOrNil(n.UpdatedAt),

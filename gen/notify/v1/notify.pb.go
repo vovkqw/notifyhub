@@ -195,7 +195,7 @@ func (AttemptOutcome) EnumDescriptor() ([]byte, []int) {
 
 type CreateNotificationRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Empty allowed for REST header-only requests; the service validates 8..128 after merging the header.
+	// В REST ключ можно передать только заголовком, поле останется пустым; после merge сервис проверит 8..128.
 	IdempotencyKey string `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
 	// Types that are valid to be assigned to Target:
 	//
@@ -442,10 +442,10 @@ func (x *GetNotificationResponse) GetNotification() *Notification {
 
 type ListNotificationsRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// 0 means the default page size (20).
+	// 0 - размер страницы по умолчанию (20).
 	PageSize  int32  `protobuf:"varint,1,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
 	PageToken string `protobuf:"bytes,2,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
-	// 0 means no filter.
+	// 0 - без фильтра.
 	Channel       Channel `protobuf:"varint,3,opt,name=channel,proto3,enum=notify.v1.Channel" json:"channel,omitempty"`
 	Status        Status  `protobuf:"varint,4,opt,name=status,proto3,enum=notify.v1.Status" json:"status,omitempty"`
 	unknownFields protoimpl.UnknownFields

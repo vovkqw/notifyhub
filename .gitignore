@@ -1,4 +1,4 @@
-# Local environment
+# Локальное окружение
 .env
 .env.*
 !.env.example
@@ -6,12 +6,12 @@
 # macOS
 .DS_Store
 
-# Build output and test artifacts
+# Сборка и артефакты тестов
 bin/
 /api
 /migrate
 coverage.out
 *.test
 
-# Local planning notes
+# Локальные заметки по плану
 docs/PLAN.md
