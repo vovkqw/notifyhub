@@ -42,7 +42,7 @@ migrate-up: ## Apply database migrations
 	@test -f .env || { echo "error: .env not found; copy .env.example to .env" >&2; exit 1; }
 	@set -a; . ./.env; set +a; $(GO) run ./cmd/migrate up
 
-migrate-down: ## Roll back database migrations
+migrate-down: ## Roll back all database migrations
 	@test -f .env || { echo "error: .env not found; copy .env.example to .env" >&2; exit 1; }
 	@set -a; . ./.env; set +a; $(GO) run ./cmd/migrate down
 

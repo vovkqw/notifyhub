@@ -55,7 +55,7 @@ make migrate-status
 make migrate-version
 ```
 
-Миграции встроены в `cmd/migrate`; `DATABASE_URL` берётся из `.env`. Повторный `make migrate-up` не падает.
+Миграции встроены в `cmd/migrate`; `DATABASE_URL` берётся из `.env`. `make migrate-down` откатывает все миграции. Повторный `make migrate-up` не падает.
 
 ## Остановка
 
@@ -66,4 +66,4 @@ make down-v
 
 `make down` останавливает контейнеры и сохраняет данные. `make down-v` удаляет контейнеры и volume. `make down -v` не работает: GNU make перехватывает `-v` как свой флаг; используйте `make down-v`.
 
-`make sqlc`, app-сервисы в compose и e2e появятся позже. Документация: [SPEC.md](docs/SPEC.md), [DECISIONS.md](docs/DECISIONS.md).
+`make sqlc` генерирует typed-запросы из `internal/store/queries`. App-сервисы в compose и e2e появятся позже. Документация: [SPEC.md](docs/SPEC.md), [DECISIONS.md](docs/DECISIONS.md).

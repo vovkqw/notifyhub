@@ -68,7 +68,8 @@ func run() (err error) {
 	case "up":
 		err = goose.UpContext(ctx, db, migrationsDir)
 	case "down":
-		err = goose.DownContext(ctx, db, migrationsDir)
+		// "down" is the reset path used by make migrate-down; remove all migrations.
+		err = goose.DownToContext(ctx, db, migrationsDir, 0)
 	case "status":
 		err = goose.StatusContext(ctx, db, migrationsDir)
 	case "version":
