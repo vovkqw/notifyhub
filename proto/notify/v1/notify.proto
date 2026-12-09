@@ -1,0 +1,197 @@
+syntax = "proto3";
+
+package notify.v1;
+
+import "buf/validate/validate.proto";
+import "google/api/annotations.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/vovkqw/notifyhub/gen/notify/v1;notifyv1";
+
+service NotificationService {
+  rpc CreateNotification(CreateNotificationRequest) returns (CreateNotificationResponse) {
+    option (google.api.http) = {
+      post: "/v1/notifications"
+      body: "*"
+    };
+  }
+
+  rpc GetNotification(GetNotificationRequest) returns (GetNotificationResponse) {
+    option (google.api.http) = {get: "/v1/notifications/{id}"};
+  }
+
+  rpc ListNotifications(ListNotificationsRequest) returns (ListNotificationsResponse) {
+    option (google.api.http) = {get: "/v1/notifications"};
+  }
+
+  rpc CancelNotification(CancelNotificationRequest) returns (CancelNotificationResponse) {
+    option (google.api.http) = {post: "/v1/notifications/{id}/cancel"};
+  }
+}
+
+service WebhookEndpointService {
+  rpc CreateWebhookEndpoint(CreateWebhookEndpointRequest) returns (CreateWebhookEndpointResponse) {
+    option (google.api.http) = {
+      post: "/v1/webhook-endpoints"
+      body: "*"
+    };
+  }
+
+  rpc ListWebhookEndpoints(ListWebhookEndpointsRequest) returns (ListWebhookEndpointsResponse) {
+    option (google.api.http) = {get: "/v1/webhook-endpoints"};
+  }
+
+  rpc DisableWebhookEndpoint(DisableWebhookEndpointRequest) returns (DisableWebhookEndpointResponse) {
+    option (google.api.http) = {post: "/v1/webhook-endpoints/{id}/disable"};
+  }
+}
+
+message CreateNotificationRequest {
+  // Empty allowed for REST header-only requests; the service validates 8..128 after merging the header.
+  string idempotency_key = 1 [(buf.validate.field).string.max_len = 128];
+
+  oneof target {
+    option (buf.validate.oneof).required = true;
+
+    EmailTarget email = 2;
+    string webhook_endpoint_id = 3 [(buf.validate.field).string.uuid = true];
+  }
+
+  string template = 4 [(buf.validate.field).string.max_len = 64];
+  google.protobuf.Struct data = 5;
+  google.protobuf.Timestamp scheduled_at = 6;
+}
+
+message CreateNotificationResponse {
+  Notification notification = 1;
+}
+
+message GetNotificationRequest {
+  string id = 1 [(buf.validate.field).string.uuid = true];
+}
+
+message GetNotificationResponse {
+  Notification notification = 1;
+}
+
+message ListNotificationsRequest {
+  // 0 means the default page size (20).
+  int32 page_size = 1 [(buf.validate.field).int32 = {
+    gte: 0
+    lte: 100
+  }];
+  string page_token = 2;
+  // 0 means no filter.
+  Channel channel = 3 [(buf.validate.field).enum.defined_only = true];
+  Status status = 4 [(buf.validate.field).enum.defined_only = true];
+}
+
+message ListNotificationsResponse {
+  repeated Notification notifications = 1;
+  string next_page_token = 2;
+}
+
+message CancelNotificationRequest {
+  string id = 1 [(buf.validate.field).string.uuid = true];
+}
+
+message CancelNotificationResponse {
+  Notification notification = 1;
+}
+
+message Notification {
+  string id = 1;
+  Channel channel = 2;
+  Status status = 3;
+
+  oneof target {
+    EmailTarget email = 4;
+    string webhook_endpoint_id = 5;
+  }
+
+  string template = 6;
+  google.protobuf.Struct data = 7;
+  google.protobuf.Timestamp scheduled_at = 8;
+  int32 attempt_count = 9;
+  string last_error = 10;
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Timestamp updated_at = 12;
+  google.protobuf.Timestamp delivered_at = 13;
+  google.protobuf.Timestamp canceled_at = 14;
+  repeated DeliveryAttempt attempts = 15;
+}
+
+message DeliveryAttempt {
+  int32 attempt_no = 1;
+  AttemptOutcome outcome = 2;
+  int32 provider_status = 3;
+  string error = 4;
+  int32 duration_ms = 5;
+  google.protobuf.Timestamp started_at = 6;
+  google.protobuf.Timestamp finished_at = 7;
+}
+
+message EmailTarget {
+  string address = 1 [(buf.validate.field).string.email = true];
+}
+
+message WebhookEndpoint {
+  string id = 1;
+  string url = 2;
+  bool enabled = 3;
+  google.protobuf.Timestamp created_at = 4;
+  google.protobuf.Timestamp updated_at = 5;
+}
+
+message CreateWebhookEndpointRequest {
+  string url = 1 [(buf.validate.field).string = {
+    min_len: 8
+    max_len: 2048
+    uri: true
+  }];
+}
+
+message CreateWebhookEndpointResponse {
+  WebhookEndpoint endpoint = 1;
+  string secret = 2;
+}
+
+message ListWebhookEndpointsRequest {}
+
+message ListWebhookEndpointsResponse {
+  repeated WebhookEndpoint endpoints = 1;
+}
+
+message DisableWebhookEndpointRequest {
+  string id = 1 [(buf.validate.field).string.uuid = true];
+}
+
+message DisableWebhookEndpointResponse {
+  WebhookEndpoint endpoint = 1;
+}
+
+enum Channel {
+  CHANNEL_UNSPECIFIED = 0;
+  CHANNEL_EMAIL = 1;
+  CHANNEL_WEBHOOK = 2;
+}
+
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  STATUS_PENDING = 1;
+  STATUS_SCHEDULED = 2;
+  STATUS_RETRYING = 3;
+  STATUS_DELIVERED = 4;
+  STATUS_FAILED = 5;
+  STATUS_DEAD = 6;
+  STATUS_CANCELED = 7;
+}
+
+enum AttemptOutcome {
+  ATTEMPT_OUTCOME_UNSPECIFIED = 0;
+  ATTEMPT_OUTCOME_SUCCESS = 1;
+  ATTEMPT_OUTCOME_TRANSIENT_ERROR = 2;
+  ATTEMPT_OUTCOME_PERMANENT_ERROR = 3;
+  ATTEMPT_OUTCOME_CANCELED = 4;
+}

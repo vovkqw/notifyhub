@@ -127,24 +127,157 @@ UC-7 не имеет HTTP-маршрута replay: наблюдение идёт
 | `dead` | Исчерпаны 5 попыток, сообщение в DLQ | да |
 | `canceled` | Отменено клиентом | да |
 
-Переходы:
+| Из | В | Кто | Условие |
+|---|---|---|---|
+| — | `pending` | API | `scheduled_at <= now() + 1s` |
+| — | `scheduled` | API | `scheduled_at > now() + 1s` |
+| `scheduled` | `pending` | relay | outbox-событие опубликовано с confirm |
+| `pending` / `scheduled` | `retrying` | worker | transient error, попытка < 5 |
+| `retrying` | `retrying` | worker | transient error, попытка < 5 |
+| `pending` / `scheduled` / `retrying` | `delivered` | worker | провайдер принял сообщение |
+| `pending` / `scheduled` / `retrying` | `failed` | worker | permanent error |
+| `pending` / `scheduled` / `retrying` | `dead` | worker | пятая попытка неуспешна |
+| `pending` / `scheduled` / `retrying` | `canceled` | API | запрос отмены |
+| `failed` / `dead` | `pending` | replay | операторский replay |
 
-- create: `pending`, если `scheduled_at <= now() + 1s`, иначе `scheduled`.
-- relay: `scheduled → pending` после publish с confirm.
-- worker: `pending`/`retrying` → `delivered`, `failed` или `dead`; transient → `retrying`.
-- cancel: `pending`/`scheduled`/`retrying` → `canceled`; терминальный статус → `412`; повторная отмена → `200`.
-- replay: `failed`/`dead` → `pending`, `attempts=0`, новая outbox-строка и запись в `replay_audit`.
+`failed` — постоянная ошибка на любой попытке. `dead` — только исчерпание 5 попыток. Оба статуса можно вернуть в работу только через replay. Worker допускает `scheduled` как due: сообщение могло оказаться в очереди до обновления статуса relay-ом. Переходов «из любого в любое» нет: каждый UPDATE содержит `WHERE status IN (...)` и проверяет `RowsAffected`.
 
-`failed` — постоянная ошибка на любой попытке. `dead` — только исчерпание 5 попыток. Оба статуса можно вернуть в работу только через replay.
+## 8. Архитектура и потоки
 
-## 8. Потоки
+### Компоненты
+
+```mermaid
+flowchart LR
+  C[Client] --> API[cmd/api<br/>gRPC + REST]
+  API --> PG[(PostgreSQL)]
+  RELAY[cmd/outbox] --> PG
+  RELAY --> MQ[(RabbitMQ)]
+  MQ --> W[cmd/worker]
+  W --> SMTP[SMTP / MailHog]
+  W --> WH[Webhook receiver]
+  W --> PG
+  W --> MQ
+  CLI[cmd/replay] --> MQ
+  CLI --> PG
+  API --> OBS[Prometheus / Jaeger]
+  RELAY --> OBS
+  W --> OBS
+  GRAF[Grafana] --> OBS
+```
+
+### Создание
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant A as API
+  participant DB as PostgreSQL
+  C->>A: CreateNotification
+  A->>A: validate + canonical hash
+  A->>DB: BEGIN
+  A->>DB: INSERT notifications
+  A->>DB: INSERT idempotency_keys
+  A->>DB: INSERT outbox (trace_parent)
+  A->>DB: COMMIT
+  A-->>C: 202 + notification
+```
+
+### Публикация outbox
+
+```mermaid
+sequenceDiagram
+  participant R as outbox relay
+  participant DB as PostgreSQL
+  participant MQ as RabbitMQ
+  R->>DB: claim due outbox (FOR UPDATE SKIP LOCKED)
+  R->>MQ: publish persistent + mandatory
+  MQ-->>R: publisher confirm
+  R->>DB: published_at
+  R->>DB: status pending
+```
+
+### Доставка и retry
+
+```mermaid
+sequenceDiagram
+  participant MQ as RabbitMQ
+  participant W as worker
+  participant DB as PostgreSQL
+  participant P as provider
+  MQ->>W: delivery
+  W->>DB: advisory lock + load
+  W->>P: SMTP / HTTP
+  alt success
+    W->>DB: attempt + delivered
+    W->>MQ: ack
+  else transient
+    W->>DB: attempt + retrying
+    W->>MQ: retry publish + ack
+  else permanent / exhausted
+    W->>DB: attempt + failed/dead
+    W->>MQ: DLQ publish + ack
+  end
+```
+
+### Структура
+
+```text
+cmd/
+  api/                 gRPC + HTTP gateway + health + metrics
+  outbox/              публикация outbox в RabbitMQ
+  worker/              consumer email/webhook + retry + DLQ
+  replay/              операторский replay DLQ
+  migrate/             goose + embedded migrations
+internal/
+  api/                 handlers, interceptors, gateway, errors
+  config/              env, валидация, секреты
+  observability/       slog, OTel, Prometheus
+  notification/        домен, статусы, валидация, сервис
+  store/               sqlc-запросы и транзакции
+  storage/postgres/    репозитории
+  broker/              connection, publisher, consumer, topology, reconnect
+  outbox/              relay, claim, janitor
+  worker/              deliver, classify, retry, attempts
+  provider/email/      SMTP
+  provider/webhook/    HTTP + HMAC
+  webhook/             SSRF guard и safe dialer
+  secretbox/           AES-256-GCM
+  template/            строгий рендер
+  version/             версия сборки
+proto/notify/v1/       контракт
+third_party/proto/     google/api и buf/validate
+gen/notify/v1/         generated Go (коммитится после генерации)
+migrations/            SQL-миграции
+deploy/                compose, RabbitMQ, Prometheus, Grafana
+tools/webhook-receiver/ демо-приёмник
+scripts/               e2e, load
+bench/                 результаты
+docs/                  SPEC, DECISIONS, RUNBOOK
+```
+
+### Потоки
 
 1. **Создание.** Клиент → API → валидация и хеш → одна транзакция PostgreSQL: `notifications` + `idempotency_keys` + `outbox` с `trace_parent` → commit → `202`.
 2. **Публикация.** Relay забирает due-строки через `FOR UPDATE SKIP LOCKED`, публикует persistent+mandatory сообщение с publisher confirm, ставит `published_at` и переводит `scheduled → pending`. Ошибка → attempts, backoff, повтор.
 3. **Доставка.** Worker берёт сообщение, держит advisory lock по notification ID, проверяет терминальный статус, вызывает SMTP/HTTP, пишет attempt и статус одной транзакцией, делает ack после commit. Transient → TTL retry; permanent → DLQ/`failed`; пятая неудача → DLQ/`dead`.
 4. **Наблюдение и replay.** `GetNotification`/`ListNotifications` отдают статус и попытки. `cmd/replay` читает DLQ, проверяет статус `failed`/`dead`, сбрасывает в `pending`, создаёт новую outbox-строку и audit, затем ack.
 
-## 9. Данные и транспорт
+## 9. Отказы
+
+| Поток | Отказ | Поведение | Что видно |
+|---|---|---|---|
+| Создание | PostgreSQL недоступен до commit | API возвращает `503`; транзакция не создаёт строк; клиент повторяет с тем же ключом | Ошибка `UNAVAILABLE`, в БД нет notification |
+| Создание | API упал после commit до ответа | Клиент повторяет запрос; idempotency возвращает тот же ID | Тот же notification, без новых строк |
+| Публикация | RabbitMQ недоступен | Outbox-строки остаются неопубликованными, attempts и backoff растут; relay переподключается | `202` уже отдан; растёт outbox lag |
+| Публикация | Relay упал после publish до `published_at` | После reclaim сообщение публикуется повторно; worker проверяет статус и advisory lock | Дубль в очереди; доставка дедуплицируется по статусу, crash-window остаётся |
+| Доставка | Провайдер вернул timeout или 5xx | Attempt + `retrying` + retry publish; исходное сообщение ack | Статус `retrying`, retry-очередь |
+| Доставка | Permanent error или пятая неудача | Attempt + `failed`/`dead` + DLQ publish; исходное сообщение ack | Статус `failed`/`dead`, сообщение в DLQ |
+| Доставка | Worker упал после отправки до commit | Сообщение redelivered; статус ещё `pending`/`retrying`; возможен повторный вызов | Дубль с тем же delivery ID; нужен дедуп получателя |
+| Доставка | PostgreSQL недоступен после ответа провайдера | Attempt и статус не сохранены; unacked вернётся; worker перезапускается с backoff | Возможен повторный вызов; статус не подтверждён |
+| Replay | PostgreSQL недоступен | DLQ-сообщение не ack, остаётся в очереди; повтор после восстановления | DLQ не теряется |
+| Replay | Replay упал после commit до ack | DLQ-сообщение вернётся; статус уже `pending`, повторный replay его пропустит | Одна новая outbox-строка, без дубля |
+
+## 10. Данные и транспорт
 
 | Таблица | Назначение |
 |---|---|
@@ -164,7 +297,7 @@ UC-7 не имеет HTTP-маршрута replay: наблюдение идёт
 
 Сообщение: JSON `{v, message_id, notification_id, channel, attempt}` и headers `x-message-id`, `x-notification-id`, `x-channel`, `x-attempt`, `traceparent`, `x-last-error`. Публикация persistent, mandatory, с confirm. Ack ручной.
 
-## 10. Гарантии и лимиты
+## 11. Гарантии и лимиты
 
 - Доставка at-least-once. Exactly-once внешнему провайдеру не обещается.
 - `message_id` — delivery ID: стабилен через retry; email `Message-ID` и `X-NotifyHub-Delivery` используют его. Replay создаёт новый ID осознанно.
@@ -177,7 +310,56 @@ UC-7 не имеет HTTP-маршрута replay: наблюдение идёт
 - Retention: опубликованный outbox — 7 дней, idempotency — 24 часа, replay audit — 90 дней.
 - Rate limit: 100 rps / burst 200 на API-ключ, in-memory на инстанс; для нагрузки поднимается через env.
 
-## 11. Проверки v1
+## 12. NFR
+
+Цели локального стенда, не обещания. Цифры фиксируются в `bench/` после замера; до замера в README их нет.
+
+| Параметр | Цель | Как проверяем |
+|---|---|---|
+| Create API | p95 ≤ 150 мс при 100 rps на Docker Desktop | `ghz`, Grafana |
+| Publish outbox | p95 ≤ 2 с от commit до confirm | метрика `outbox_publish_duration` |
+| Первая доставка | ≤ 5 с после publish без задержки провайдера | trace и метрика |
+| Retry | 5s / 30s / 2m / 10m по конфигу | интеграционный тест с короткими задержками |
+| Долговечность | принятое уведомление переживает рестарт API, worker и RabbitMQ | e2e с рестартом |
+| Ограничения | body 1 МБ, payload 32 КБ, `scheduled_at` 30 дней, 100 endpoint’ов | валидация и тесты |
+| Shutdown | SIGTERM за ≤ 15 с | e2e |
+| Наблюдаемость | один trace на уведомление; метрики API, outbox, worker, очередей | Jaeger, Prometheus |
+| Безопасность | API key, SSRF guard, AES-GCM, без секретов и payload в логах | тесты и `gitleaks` |
+| Доступность | локальный Docker Compose; HA и SLA не входят | вне scope |
+
+## 13. Библиотеки
+
+Версии фиксируются в `go.mod`, `go.sum` и tool-конфиге; `latest` не используется.
+
+| Компонент | Версия | Зачем | Альтернатива | Почему не она |
+|---|---|---|---|---|
+| Go | 1.27.0 | язык и runtime | нет | — |
+| `google.golang.org/grpc` | v1.87.0 | gRPC server/client | connect-go | нужен grpc-gateway и protovalidate |
+| `grpc-gateway/v2` | v2.34.0 | REST из proto | ручной REST | два контракта расходятся |
+| `protovalidate-go` | v1.4.1 | валидация из proto | protoc-gen-validate | CEL и единый Buf |
+| `google.golang.org/protobuf` | v1.36.12 | generated types | gogo/protobuf | устаревшая экосистема |
+| `pgx/v5` | v5.13.0 | PostgreSQL | database/sql + lib/pq | pgx types, pool, COPY |
+| `amqp091-go` | v1.17.0 | AMQP 0-9-1 | AMQP 1.0 | RabbitMQ 4.1 и confirms проще |
+| `go-mail` | v0.8.2 | SMTP/MIME/TLS | net/smtp | ручной MIME и TLS |
+| `goose/v3` | v3.30.2 | миграции | golang-migrate | embed.FS и простые команды |
+| `prometheus/client_golang` | v1.25.0 | метрики | OTel metrics only | Prometheus и Grafana уже в стеке |
+| `go.opentelemetry.io/otel` | v1.48.0 | trace | vendor SDK | OTLP и Jaeger без привязки |
+| `otelgrpc` | v0.73.0 | gRPC-спаны | ручные interceptors | стандартные атрибуты |
+| `testcontainers-go` | v0.45.0 | integration | compose в тестах | изоляция и чистые контейнеры |
+| `testify` | v1.12.1 | assertions | stdlib | короче табличные тесты |
+| `google/uuid` | v1.6.0 | UUID | satori/go.uuid | поддерживается |
+| `golang.org/x/time` | v0.16.0 | rate limit | свой bucket | стандартный limiter |
+| `buf` | v1.47.2 | lint/build proto | protoc | proto-first и lint |
+| `sqlc` | v1.30.0 | typed SQL | sqlx | проверка запросов на генерации |
+| `protoc-gen-go` | v1.36.12 | Go types | нет | — |
+| `protoc-gen-go-grpc` | v1.6.2 | gRPC stubs | нет | — |
+| `protoc-gen-grpc-gateway` | v2.34.0 | REST gateway | нет | — |
+| `protoc-gen-openapiv2` | v2.34.0 | OpenAPI | нет | — |
+| `golangci-lint` | v2.16.0 | lint | vet + staticcheck | один конфиг и CI |
+| `ghz` | v0.121.0 | нагрузка gRPC | свой loadgen | готовые p50/p95/p99 |
+| `grpcurl` | v1.9.4 | health/reflection | REST curl | проверка gRPC-контракта |
+
+## 14. Проверки v1
 
 - [ ] **UC-1** — `POST /v1/notifications` с email и `Idempotency-Key` → `202`; в PostgreSQL одна `notifications` и одна `outbox` с тем же `notification_id`.
 - [ ] **UC-1** — MailHog показывает письмо; тема и тело из шаблона; `Message-ID` равен delivery ID и не меняется на retry.
@@ -200,7 +382,7 @@ UC-7 не имеет HTTP-маршрута replay: наблюдение идёт
 - [ ] **UC-1…8** — `/healthz` 200; `/readyz` 503 при остановленной PostgreSQL; `/metrics` не на публичном порту; `notifications_created_total` и `delivery_attempts_total` растут.
 - [ ] **UC-1…8** — один trace в Jaeger от `CreateNotification` до provider; `go test -race ./...`, `make test-integration`, `make e2e` зелёные; 10 одновременных дублей → один вызов провайдера; crash-window описан.
 
-## 12. Допущения
+## 15. Допущения
 
 - Один статический API-ключ; ключ длиной не меньше 16 символов.
 - Время в UTC, БД — `timestamptz`; `scheduled_at` не дальше 30 дней.
@@ -212,7 +394,7 @@ UC-7 не имеет HTTP-маршрута replay: наблюдение идёт
 - Replay — только CLI, без HTTP-маршрута.
 - Rate limit — in-memory на инстанс; для нагрузочного профиля поднимается через env.
 
-## 13. Глоссарий
+## 16. Глоссарий
 
 | Термин | Значение |
 |---|---|
@@ -227,6 +409,6 @@ UC-7 не имеет HTTP-маршрута replay: наблюдение идёт
 | Delivery ID | `outbox.message_id`; стабилен через retry, новый при replay |
 | Traceparent | W3C-контекст, сохранённый в outbox и переданный в AMQP headers |
 
-## 14. Решения
+## 17. Решения
 
 Архитектурные решения и альтернативы: [DECISIONS.md](DECISIONS.md), ADR-1…ADR-8.

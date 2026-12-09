@@ -1,0 +1,14 @@
+# google/api and buf/validate are vendored under third_party/proto:
+# the BSR endpoint returns 403 in this environment.
+version: v2
+modules:
+  - path: proto
+  - path: third_party/proto
+lint:
+  use:
+    - STANDARD
+  ignore:
+    - third_party/proto
+breaking:
+  use:
+    - FILE
