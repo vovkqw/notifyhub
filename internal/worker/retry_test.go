@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -73,6 +74,50 @@ func TestRetryPlanAttempts(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Fatalf("Plan() = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRetryPlanBoundaries(t *testing.T) {
+	for count := 1; count <= 5; count++ {
+		count := count
+		t.Run(fmt.Sprintf("%d delays", count), func(t *testing.T) {
+			delays := make([]time.Duration, count)
+			for index := range delays {
+				delays[index] = time.Duration(index+1) * time.Second
+			}
+
+			plan, err := NewRetryPlan(delays)
+			if err != nil {
+				t.Fatalf("NewRetryPlan() error = %v", err)
+			}
+			if got := plan.MaxAttempts(); got != count+1 {
+				t.Fatalf("MaxAttempts() = %d, want %d", got, count+1)
+			}
+
+			for attempt := 1; attempt < count+1; attempt++ {
+				decision, err := plan.Plan(attempt)
+				if err != nil {
+					t.Fatalf("Plan(%d) error = %v", attempt, err)
+				}
+				if !decision.Retry || decision.Dead {
+					t.Fatalf("Plan(%d) = %+v, want retry", attempt, decision)
+				}
+				if decision.Delay != delays[attempt-1] {
+					t.Fatalf("Plan(%d) delay = %s, want %s", attempt, decision.Delay, delays[attempt-1])
+				}
+				if decision.NextAttempt != attempt+1 {
+					t.Fatalf("Plan(%d) next = %d, want %d", attempt, decision.NextAttempt, attempt+1)
+				}
+			}
+
+			decision, err := plan.Plan(count + 1)
+			if err != nil {
+				t.Fatalf("Plan(%d) error = %v", count+1, err)
+			}
+			if !decision.Dead || decision.Retry {
+				t.Fatalf("Plan(%d) = %+v, want dead", count+1, decision)
 			}
 		})
 	}

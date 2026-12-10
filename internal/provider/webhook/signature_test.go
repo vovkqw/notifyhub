@@ -58,6 +58,32 @@ func TestVerifySignatureRejectsTampering(t *testing.T) {
 	}
 }
 
+func TestSignatureEmptyParts(t *testing.T) {
+	tests := []struct {
+		name      string
+		secret    []byte
+		timestamp string
+		body      []byte
+	}{
+		{name: "empty secret", secret: nil, timestamp: "1700000000", body: []byte("body")},
+		{name: "empty body", secret: []byte("secret"), timestamp: "1700000000", body: nil},
+		{name: "empty timestamp", secret: []byte("secret"), timestamp: "", body: []byte("body")},
+		{name: "empty all", secret: nil, timestamp: "", body: nil},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			signature := Signature(tc.secret, tc.timestamp, tc.body)
+			if !VerifySignature(tc.secret, tc.timestamp, signature, tc.body) {
+				t.Fatal("VerifySignature() rejected its own signature")
+			}
+			if VerifySignature(tc.secret, tc.timestamp+".", signature, tc.body) {
+				t.Fatal("VerifySignature() accepted changed timestamp")
+			}
+		})
+	}
+}
+
 func TestSignatureLowercaseHex(t *testing.T) {
 	signature := Signature([]byte("secret"), "1700000000", []byte("body"))
 	hexPart := strings.TrimPrefix(signature, "v1=")

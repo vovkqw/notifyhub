@@ -40,6 +40,17 @@ make replay ARGS='--channel email --limit 10 --notification <id> --reason "provi
 
 Сбор метрик пассивный: недоступность Prometheus или Grafana не останавливает `api`, `outbox` и `worker` и не меняет at-least-once доставку. Потеря истории `prom_data` влияет только на графики и запросы, но не на очереди, PostgreSQL или доставленные уведомления.
 
+## Тесты и coverage
+
+Unit-тесты не требуют Docker: `make test` запускает `go test ./...`, `make test-race` - `go test -race -count=1 ./...`. Интеграционные тесты помечены build-тегом `integration` и запускаются отдельно.
+
+`make coverage` запускает unit-тесты с race detector, пишет `coverage.out` и проверяет пороги:
+
+- domain: `internal/notification`, `internal/worker`, `internal/webhook`, `internal/secretbox`, `internal/template` - не ниже 80%;
+- overall: все остальные пакеты без `cmd`, `gen`, `internal/store`, `tools` и `migrations` - не ниже 65%.
+
+Подробный отчёт: `go tool cover -func=coverage.out`.
+
 ## Требования
 
 Go 1.27, Docker Desktop с Docker Compose, GNU make.

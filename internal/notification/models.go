@@ -61,6 +61,30 @@ func (s Status) Terminal() bool {
 	}
 }
 
+// CanTransitionTo проверяет допустимый переход между статусами.
+// Переходы из failed и dead в pending разрешены только replay.
+func (s Status) CanTransitionTo(next Status) bool {
+	switch s {
+	case StatusScheduled:
+		return next == StatusPending ||
+			next == StatusRetrying ||
+			next == StatusDelivered ||
+			next == StatusFailed ||
+			next == StatusDead ||
+			next == StatusCanceled
+	case StatusPending, StatusRetrying:
+		return next == StatusRetrying ||
+			next == StatusDelivered ||
+			next == StatusFailed ||
+			next == StatusDead ||
+			next == StatusCanceled
+	case StatusFailed, StatusDead:
+		return next == StatusPending
+	default:
+		return false
+	}
+}
+
 // Outcome - результат одной попытки доставки.
 type Outcome string
 

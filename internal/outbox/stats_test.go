@@ -44,28 +44,8 @@ func TestStatsReporterRunRefreshesImmediately(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		done <- reporter.Run(ctx)
-	}()
-
-	deadline := time.Now().Add(time.Second)
-	for {
-		repo.mu.Lock()
-		calls := repo.statsCalls
-		repo.mu.Unlock()
-		if calls > 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			cancel()
-			t.Fatal("StatsReporter did not call Stats()")
-		}
-		time.Sleep(time.Millisecond)
-	}
-
 	cancel()
-	if runErr := <-done; runErr != nil {
+	if runErr := reporter.Run(ctx); runErr != nil {
 		t.Fatalf("Run() error = %v", runErr)
 	}
 

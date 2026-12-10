@@ -55,6 +55,28 @@ func TestRenderUnicodeAndNoHTMLEscaping(t *testing.T) {
 	}
 }
 
+func TestRenderPreservesCRLF(t *testing.T) {
+	got, err := Render(
+		"Subject\r\nline",
+		"line 1\r\nline 2\r\n{{.name}}\r\n",
+		map[string]any{"name": "Анна"},
+	)
+	if err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+
+	want := Rendered{
+		Subject: "Subject\r\nline",
+		Body:    "line 1\r\nline 2\r\nАнна\r\n",
+	}
+	if got != want {
+		t.Fatalf("Render() = %#v, want %#v", got, want)
+	}
+	if strings.Contains(strings.ReplaceAll(got.Body, "\r\n", ""), "\n") {
+		t.Fatal("Render() normalized CRLF into LF")
+	}
+}
+
 func TestRenderMissingKey(t *testing.T) {
 	check := func(t *testing.T, subject, body string) {
 		t.Helper()

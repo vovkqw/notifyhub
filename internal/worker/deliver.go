@@ -270,6 +270,15 @@ func (s *Service) deliver(ctx context.Context, message broker.Message, tracepare
 		return nil
 	}
 
+	if !current.Status.CanTransitionTo(attempt.Result.Status) {
+		s.logMessage(ctx, slog.LevelInfo, "worker result skipped", message,
+			slog.String("from_status", string(current.Status)),
+			slog.String("to_status", string(attempt.Result.Status)),
+			slog.String("reason", "invalid_transition"),
+		)
+		return nil
+	}
+
 	if err := s.repo.SaveResult(ctx, attempt.Result); err != nil {
 		if errors.Is(err, notification.ErrInvalidState) {
 			s.logMessage(ctx, slog.LevelInfo, "worker result skipped", message,

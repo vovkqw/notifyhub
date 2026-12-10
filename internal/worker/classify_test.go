@@ -71,6 +71,16 @@ func TestClassifyErrorClasses(t *testing.T) {
 			want: ClassPermanent,
 		},
 		{
+			name: "email invalid message",
+			err:  fmt.Errorf("%w: bad", email.ErrInvalidMessage),
+			want: ClassPermanent,
+		},
+		{
+			name: "email message too large",
+			err:  fmt.Errorf("%w: too large", email.ErrMessageTooLarge),
+			want: ClassPermanent,
+		},
+		{
 			name: "email send error permanent",
 			err:  &email.SendError{Class: email.ClassPermanent, Code: 550, Err: errors.New("rejected")},
 			want: ClassPermanent,
