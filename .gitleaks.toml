@@ -1,0 +1,12 @@
+title = "NotifyHub gitleaks allowlist"
+description = "Локальные dev-примеры и тестовые фикстуры, не являющиеся секретами."
+
+[allowlist]
+description = "Узкий allowlist для примеров документации и тестовых ключей."
+paths = [
+  '''(^|/)README\.md$''',
+  '''(^|/)docs/RUNBOOK\.md$''',
+  '''(^|/)\.env\.example$''',
+  '''(^|/)internal/api/grpc_test\.go$''',
+  '''(^|/)internal/config/config_test\.go$''',
+]
