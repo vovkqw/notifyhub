@@ -183,4 +183,4 @@ make down-v
 
 `make down` останавливает контейнеры и сохраняет данные. `make down-v` удаляет контейнеры и volume. `make down -v` не работает: GNU make перехватывает `-v` как свой флаг; используйте `make down-v`.
 
-`make sqlc` генерирует typed-запросы из `internal/store/queries`, `make proto` проверяет proto-контракты и генерирует код в `gen`. Документация: [SPEC.md](docs/SPEC.md), [DECISIONS.md](docs/DECISIONS.md), [QUEUES.md](docs/QUEUES.md).
+`make sqlc` генерирует typed-запросы из `internal/store/queries`, `make proto` проверяет proto-контракты и генерирует код в `gen`. Документация: [SPEC.md](docs/SPEC.md), [DECISIONS.md](docs/DECISIONS.md), [QUEUES.md](docs/QUEUES.md), [EMAIL.md](docs/EMAIL.md).

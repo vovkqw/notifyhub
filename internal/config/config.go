@@ -43,6 +43,7 @@ type Config struct {
 	RabbitMQURL          string
 	SMTPAddr             string
 	SMTPFrom             string
+	SMTPTLS              string
 	WebhookSecretKey     []byte
 	WebhookAllowPrivate  bool
 	OutboxPollInterval   time.Duration
@@ -116,6 +117,17 @@ func Load() (Config, error) {
 	smtpFrom, err := requiredMailbox("SMTP_FROM")
 	add(err)
 	cfg.SMTPFrom = smtpFrom
+
+	cfg.SMTPTLS = strings.ToLower(strings.TrimSpace(getenv("SMTP_TLS", "none")))
+	switch cfg.SMTPTLS {
+	case "none", "starttls", "tls":
+	default:
+		add(errors.New("SMTP_TLS: must be one of: none, starttls, tls"))
+	}
+	// В prod открытая передача писем запрещена, TLS обязателен.
+	if cfg.SMTPTLS == "none" && cfg.AppEnv == "prod" {
+		add(errors.New("SMTP_TLS: must be starttls or tls when APP_ENV=prod"))
+	}
 
 	webhookSecret, err := webhookSecretKey()
 	add(err)

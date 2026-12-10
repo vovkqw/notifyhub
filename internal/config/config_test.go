@@ -31,6 +31,7 @@ func setEnv(t *testing.T, overrides map[string]string) {
 		"RABBITMQ_URL":                "amqp://guest:guest@localhost:5672/",
 		"SMTP_ADDR":                   "localhost:1025",
 		"SMTP_FROM":                   "NotifyHub <no-reply@example.com>",
+		"SMTP_TLS":                    "",
 		"WEBHOOK_SECRET_KEY":          testWebhookSecret(),
 		"WEBHOOK_ALLOW_PRIVATE":       "",
 		"OUTBOX_POLL_INTERVAL":        "",
@@ -67,6 +68,7 @@ func TestLoadValid(t *testing.T) {
 		"RABBITMQ_URL":                "amqps://app:secret@mq.example.com:5671/notify",
 		"SMTP_ADDR":                   "smtp.example.com:587",
 		"SMTP_FROM":                   "NotifyHub <notify@example.org>",
+		"SMTP_TLS":                    "starttls",
 		"WEBHOOK_SECRET_KEY":          base64.StdEncoding.EncodeToString(secret),
 		"WEBHOOK_ALLOW_PRIVATE":       "false",
 		"OUTBOX_POLL_INTERVAL":        "250ms",
@@ -117,6 +119,9 @@ func TestLoadValid(t *testing.T) {
 	}
 	if cfg.SMTPFrom != "NotifyHub <notify@example.org>" {
 		t.Errorf("SMTPFrom = %q, want %q", cfg.SMTPFrom, "NotifyHub <notify@example.org>")
+	}
+	if cfg.SMTPTLS != "starttls" {
+		t.Errorf("SMTPTLS = %q, want %q", cfg.SMTPTLS, "starttls")
 	}
 	if !bytes.Equal(cfg.WebhookSecretKey, secret) {
 		t.Error("WebhookSecretKey does not match the decoded env value")
@@ -185,6 +190,9 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.MetricsAddr != ":9091" {
 		t.Errorf("MetricsAddr = %q, want %q", cfg.MetricsAddr, ":9091")
+	}
+	if cfg.SMTPTLS != "none" {
+		t.Errorf("SMTPTLS = %q, want %q", cfg.SMTPTLS, "none")
 	}
 	if cfg.WebhookAllowPrivate {
 		t.Error("WebhookAllowPrivate = true, want false")
@@ -543,6 +551,33 @@ func TestLoadInvalidURLHost(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoadInvalidSMTPTLS(t *testing.T) {
+	t.Run("invalid value", func(t *testing.T) {
+		setEnv(t, map[string]string{"SMTP_TLS": "ssl"})
+		_, err := Load()
+		if err == nil {
+			t.Fatal("Load() error = nil, want error")
+		}
+		if !strings.Contains(err.Error(), "SMTP_TLS") {
+			t.Errorf("Load() error = %q, want it to name SMTP_TLS", err)
+		}
+	})
+
+	t.Run("none in prod", func(t *testing.T) {
+		setEnv(t, map[string]string{"APP_ENV": "prod", "SMTP_TLS": "none"})
+		_, err := Load()
+		if err == nil {
+			t.Fatal("Load() error = nil, want error")
+		}
+		if !strings.Contains(err.Error(), "SMTP_TLS") {
+			t.Errorf("Load() error = %q, want it to name SMTP_TLS", err)
+		}
+		if !strings.Contains(err.Error(), "tls") {
+			t.Errorf("Load() error = %q, want it to require TLS", err)
+		}
+	})
 }
 
 func TestLoadNormalizesLogLevel(t *testing.T) {
