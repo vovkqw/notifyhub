@@ -12,6 +12,3 @@ bin/
 /migrate
 coverage.out
 *.test
-
-# Локальные заметки по плану
-docs/PLAN.md

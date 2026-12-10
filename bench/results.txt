@@ -2,7 +2,7 @@ NotifyHub load results
 ======================
 
 Дата: 2026-12-10, 18:30-19:00 UTC (21:30-22:00 +03)
-Commit под нагрузкой: 07d92ca (Stage 27; нагрузочный harness добавлен Stage 28)
+Commit под нагрузкой: 07d92ca
 Стенд: Apple M5, 10 cores, 16 GiB RAM, macOS 27.2 arm64
 Docker Desktop 29.8.0: 10 CPUs, 7.75 GiB RAM на VM, без per-service CPU limits
 Jaeger: mem_limit 512m; остальные app/infra контейнеры без Docker limits
