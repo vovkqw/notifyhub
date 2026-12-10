@@ -199,6 +199,14 @@ start_receiver() {
 	wait_http "$RECEIVER_URL/healthz" 200 60
 }
 
+pause_worker() {
+	docker pause notifyhub-worker >/dev/null
+}
+
+unpause_worker() {
+	docker unpause notifyhub-worker >/dev/null 2>&1 || true
+}
+
 signature_for() {
 	local secret="$1"
 	local timestamp="$2"
@@ -325,7 +333,12 @@ retry_key="e2e-retry-key-$(date +%s)-$RANDOM"
 retry_response="$(create_notification "$retry_key" "$webhook_payload")"
 retry_id="$(jq -er '.notification.id' <<<"$retry_response")"
 wait_retry_started "$retry_id" 30
+
+# Не даём worker'у тратить retry, пока receiver пересоздаётся: DNS-имя
+# webhook-receiver на это время исчезает, и сетевые ошибки съедают попытки.
+pause_worker
 start_receiver "$webhook_secret" 200
+unpause_worker
 wait_notification_status "$retry_id" "STATUS_DELIVERED" 60
 retry_attempts="$(notification_attempts "$retry_id")"
 [ "$retry_attempts" -ge 2 ] || die "retry attempts = $retry_attempts, want at least 2"
