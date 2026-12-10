@@ -10,7 +10,7 @@ LDFLAGS := -X github.com/vovkqw/notifyhub/internal/version.Version=$(VERSION)
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build test test-race test-integration coverage lint fmt proto sqlc migrate-up migrate-down migrate-status migrate-version replay up down down-v ps e2e bench
+.PHONY: help build test test-race test-integration coverage check lint fmt proto sqlc migrate-up migrate-down migrate-status migrate-version replay up down down-v ps e2e bench
 
 help: ## Показать цели
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
@@ -25,6 +25,12 @@ build: ## Собрать api, outbox, worker, migrate и replay
 
 test: ## Запустить unit-тесты
 	$(GO) test ./...
+
+check: ## Быстрые локальные проверки без Docker
+	@test -z "$$(gofmt -l cmd internal tools)"
+	$(GO) vet ./...
+	$(GO) test -race -count=1 ./...
+	$(GO) build ./...
 
 test-race: ## Запустить тесты с race detector
 	$(GO) test -race -count=1 ./...
