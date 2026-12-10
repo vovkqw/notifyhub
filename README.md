@@ -48,6 +48,8 @@ Unit-тесты не требуют Docker: `make test` запускает `go t
 
 `make e2e` запускает полный сценарий на чистом compose-стеке через `deploy/docker-compose.e2e.yml`: email в MailHog, webhook с HMAC, retry 500 → 200, DLQ → replay, cancel и idempotency. Скрипт начинает с `down -v`, использует polling вместо фиксированных пауз, при ошибке печатает логи контейнеров и удаляет стек. Успешный прогон оставляет стек запущенным для осмотра.
 
+Нагрузочные замеры запускаются через `make bench ARGS=create|outbox|worker|backpressure|soak|all`. Для ghz: `go install github.com/bojand/ghz/cmd/ghz@v0.121.0`. Результаты и команды воспроизведения лежат в `bench/results.txt`.
+
 `make coverage` запускает unit-тесты с race detector, пишет `coverage.out` и проверяет пороги:
 
 - domain: `internal/notification`, `internal/worker`, `internal/webhook`, `internal/secretbox`, `internal/template` - не ниже 80%;

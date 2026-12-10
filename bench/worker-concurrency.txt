@@ -1,0 +1,4 @@
+concurrency=8 count=1000 elapsed_ms=1497 throughput_per_s=668.00 receiver_delay=10ms
+concurrency=16 count=1000 elapsed_ms=766 throughput_per_s=1305.48 receiver_delay=10ms
+concurrency=32 count=1000 elapsed_ms=415 throughput_per_s=2409.64 receiver_delay=10ms
+dlq=0

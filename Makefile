@@ -83,5 +83,5 @@ ps: ## Показать статус стека
 e2e: ## Запустить e2e
 	bash scripts/e2e.sh
 
-bench: ## Запустить нагрузочные тесты
-	bash scripts/load.sh
+bench: ## Запустить нагрузочные тесты (ARGS=create|outbox|worker|backpressure|soak|all)
+	PATH="$(GOBIN):$$PATH" bash scripts/load.sh $(ARGS)

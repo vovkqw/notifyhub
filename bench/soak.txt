@@ -1,0 +1,12 @@
+count=60000
+rps=100
+duration=10m
+elapsed_ms=767775
+delivered=60000
+queue_after_create_ready=1
+queue_after_create_unacked=1
+queue_ready=1
+queue_unacked=1
+dlq=0
+mem_before=notifyhub-worker 10.47MiB / 7.748GiB notifyhub-api 38.73MiB / 7.748GiB notifyhub-outbox 27.11MiB / 7.748GiB 
+mem_after=notifyhub-worker 29.25MiB / 7.748GiB notifyhub-api 42.93MiB / 7.748GiB notifyhub-outbox 34.8MiB / 7.748GiB 
