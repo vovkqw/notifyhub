@@ -115,6 +115,22 @@
 2. Replay через `cmd/replay` создаёт новую доставку: новый delivery ID, статус `pending` и событие `outbox(delivery)`. Исходное DLQ-сообщение подтверждается только после commit.
 3. Повторная публикация старого сообщения в `notify.delivery` не выполняется.
 
+## Publisher и Consumer
+
+Publisher использует отдельный channel в confirm mode и сериализует публикации mutex-ом. Каждая публикация выполняется с `delivery_mode=2` и `mandatory=true`, ждёт `DeferredConfirmation` до 5 секунд и возвращает ошибку при nack, таймауте или `basic.return` для unroutable сообщения. Возвраты сопоставляются по `MessageId`. `Close` закрывает channel в пределах 10 секунд и не закрывает общее соединение.
+
+Consumer открывает отдельный channel на каждый экземпляр, ставит `Qos(prefetch, 0, false)` и использует ручной ack. Handler возвращает `Ack` или `NackDrop`: успех подтверждается `Ack(false)`, poison отклоняется `Nack(false, false)`, retry и DLQ выполняются отдельной публикацией с последующим `Ack`. `Nack(requeue=true)` не используется. `NotifyCancel` и закрытие channel завершают `Run` с ошибкой, чтобы supervisor перезапустил consumer. `Close` ждёт in-flight handler и закрывает channel в пределах 10 секунд.
+
+Логи содержат только `message_id`, `notification_id`, `channel`, `attempt`, `outcome` и `duration_ms`. Тело сообщения и произвольные headers не логируются.
+
+Метрики:
+
+| Метрика | Labels | Смысл |
+|---|---|---|
+| `broker_publish_total` | `result` | Публикации: `success`, `error`, `unroutable`, `nack`, `timeout` |
+| `broker_consume_total` | `result` | Обработка: `ack`, `nack`, `error` |
+| `broker_reconnects_total` | - | Переподключения к broker |
+
 ## Декларация
 
 Сервисы вызывают один builder с одинаковым `RETRY_DELAYS` и идемпотентно объявляют exchanges, queues и bindings при старте. Повторная декларация с теми же аргументами завершается успешно.
