@@ -378,7 +378,7 @@ func (s *Service) deliverProvider(
 ) (*int32, error) {
 	switch message.Channel {
 	case notification.ChannelEmail:
-		return s.deliverEmail(ctx, current)
+		return s.deliverEmail(ctx, current, message)
 	case notification.ChannelWebhook:
 		return s.deliverWebhook(ctx, current, message)
 	default:
@@ -393,6 +393,7 @@ func (s *Service) deliverProvider(
 func (s *Service) deliverEmail(
 	ctx context.Context,
 	current notification.Notification,
+	deliveryMessage broker.Message,
 ) (*int32, error) {
 	if current.Email == nil || strings.TrimSpace(*current.Email) == "" {
 		return nil, newPermanentFailure("email_missing", errors.New("notification email is empty"))
@@ -434,10 +435,11 @@ func (s *Service) deliverEmail(
 	}
 
 	message := email.EmailMessage{
-		To:        *current.Email,
-		Subject:   rendered.Subject,
-		TextBody:  rendered.Body,
-		MessageID: email.NewMessageID(current.ID),
+		To:             *current.Email,
+		Subject:        rendered.Subject,
+		TextBody:       rendered.Body,
+		NotificationID: current.ID,
+		MessageID:      email.NewMessageID(deliveryMessage.MessageID),
 	}
 
 	providerCtx, cancel := context.WithTimeout(ctx, s.deliveryTimeout)

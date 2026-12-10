@@ -26,7 +26,7 @@ func TestNewMessageID(t *testing.T) {
 	}
 }
 
-func TestNotificationIDFromMessageID(t *testing.T) {
+func TestDeliveryIDFromMessageID(t *testing.T) {
 	id := uuid.MustParse("11111111-1111-1111-1111-111111111111")
 	messageID := NewMessageID(id)
 
@@ -48,12 +48,12 @@ func TestNotificationIDFromMessageID(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, ok := NotificationIDFromMessageID(tt.messageID)
+			got, ok := DeliveryIDFromMessageID(tt.messageID)
 			if ok != tt.wantOK {
-				t.Fatalf("NotificationIDFromMessageID() ok = %v, want %v", ok, tt.wantOK)
+				t.Fatalf("DeliveryIDFromMessageID() ok = %v, want %v", ok, tt.wantOK)
 			}
 			if got != tt.want {
-				t.Fatalf("NotificationIDFromMessageID() = %v, want %v", got, tt.want)
+				t.Fatalf("DeliveryIDFromMessageID() = %v, want %v", got, tt.want)
 			}
 		})
 	}

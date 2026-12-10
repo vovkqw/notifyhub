@@ -14,13 +14,13 @@
 
 ## Message-ID
 
-Для notification ID `6ba7b810-9dad-11d1-80b4-00c04fd430c8`:
+Для delivery ID `6ba7b810-9dad-11d1-80b4-00c04fd430c8`:
 
 ```text
 <6ba7b810-9dad-11d1-80b4-00c04fd430c8@notifyhub.local>
 ```
 
-ID не зависит от попытки, поэтому retry остаётся тем же письмом для получателя и дедупликации.
+Message-ID строится из delivery ID, а не из notification ID. Delivery ID не зависит от попытки, поэтому retry остаётся тем же письмом для получателя и дедупликации. Notification ID передаётся провайдеру отдельно и используется только в логах.
 
 ## Шаблоны
 

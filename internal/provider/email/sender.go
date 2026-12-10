@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/wneessen/go-mail"
 )
 
@@ -228,7 +229,9 @@ func (s *MailSender) logFailure(
 // logAttrs собирает общие поля лога.
 func (s *MailSender) logAttrs(message EmailMessage, result Result) []any {
 	notificationID := ""
-	if id, ok := NotificationIDFromMessageID(message.MessageID); ok {
+	if message.NotificationID != uuid.Nil {
+		notificationID = message.NotificationID.String()
+	} else if id, ok := DeliveryIDFromMessageID(message.MessageID); ok {
 		notificationID = id.String()
 	}
 	return []any{

@@ -325,6 +325,38 @@ func TestSendUnicodeSubject(t *testing.T) {
 	}
 }
 
+func TestSendLogsSeparateNotificationAndDeliveryIDs(t *testing.T) {
+	server := startFakeSMTP(t, 0, 0)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	sender := newTestSender(t, server.addr(), logger)
+
+	notificationID := uuid.MustParse("11111111-1111-1111-1111-111111111111")
+	deliveryID := uuid.MustParse("22222222-2222-2222-2222-222222222222")
+	message := EmailMessage{
+		To:             "user@example.com",
+		Subject:        "subject",
+		TextBody:       "body",
+		NotificationID: notificationID,
+		MessageID:      NewMessageID(deliveryID),
+	}
+	if _, err := sender.Send(context.Background(), message); err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+	server.wait(t)
+
+	var record map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(logs.String())), &record); err != nil {
+		t.Fatalf("decode log record: %v\n%s", err, logs.String())
+	}
+	if got := record["notification_id"]; got != notificationID.String() {
+		t.Errorf("log notification_id = %v, want %s", got, notificationID)
+	}
+	if got := record["message_id"]; got != NewMessageID(deliveryID) {
+		t.Errorf("log message_id = %v, want %s", got, NewMessageID(deliveryID))
+	}
+}
+
 func TestSendLogging(t *testing.T) {
 	id := uuid.MustParse("44444444-4444-4444-4444-444444444444")
 	subject := "Log secret subject 12345"

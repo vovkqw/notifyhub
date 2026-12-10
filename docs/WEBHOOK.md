@@ -6,14 +6,14 @@
 
 | Header | Значение |
 |---|---|
-| `X-NotifyHub-Delivery` | стабильный `message_id` доставки |
+| `X-NotifyHub-Delivery` | delivery ID, стабилен между retry |
 | `X-NotifyHub-Timestamp` | Unix seconds |
 | `X-NotifyHub-Signature` | `v1=<hex HMAC-SHA256>` |
 | `X-NotifyHub-Attempt` | номер попытки |
 
 Подпись считается над `timestamp + "." + body` с секретом endpoint'а. Получатель обязан проверить её через `hmac.Equal`; сравнение строк через `==` не используется.
 
-Timestamp принимается только в окне ±5 минут. `X-NotifyHub-Delivery` не меняется между retry, поэтому получатель может дедуплицировать доставку.
+Timestamp принимается только в окне ±5 минут. `X-NotifyHub-Delivery` - delivery ID, тот же `message_id` из outbox. Он не меняется между retry, поэтому получатель может дедуплицировать доставку по этому заголовку.
 
 ## HTTP-политика
 
@@ -60,6 +60,8 @@ Timestamp принимается только в окне ±5 минут. `X-Not
 | `STATUS` | статус успешного ответа, по умолчанию `200` |
 | `DELAY` | задержка ответа, например `2s` |
 
+Приёмник дедуплицирует подписанные запросы по `X-NotifyHub-Delivery` после проверки подписи и timestamp. Хранится in-memory map, где ключ - delivery ID, значение - последний сконфигурированный `STATUS`; TTL 1 час, максимум 10000 записей, при переполнении вытесняется самая старая. Повтор с тем же delivery ID сразу возвращает `200` без задержки и обработки, даже если первый ответ был `4xx`/`5xx`. В логи попадают только метаданные; тело, секрет и подпись не логируются.
+
 Секрет берётся из ответа `CreateWebhookEndpoint` и передаётся receiver-у через окружение. Для локальной проверки можно запустить бинарник напрямую:
 
 ```sh
@@ -81,4 +83,4 @@ go test -race ./internal/provider/webhook/...
 go test -race ./tools/webhook-receiver/...
 ```
 
-Тесты покрывают подпись и tamper, timestamp, headers, 2xx/4xx/5xx, 429, redirect limit/cross-host/method change, timeout, лимит ответа, receiver 200/400/500, задержку и отсутствие секрета в логах.
+Тесты покрывают подпись и tamper, timestamp, headers, 2xx/4xx/5xx, 429, redirect limit/cross-host/method change, timeout, лимит ответа, receiver 200/400/500, дедупликацию по delivery ID, задержку и отсутствие секрета в логах.

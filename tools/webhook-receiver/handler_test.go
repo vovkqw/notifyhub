@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -246,5 +247,209 @@ func TestHandlerLogsMetadataOnly(t *testing.T) {
 		if strings.Contains(logged, forbidden) {
 			t.Fatalf("log contains forbidden value %q: %s", forbidden, logged)
 		}
+	}
+}
+
+func dedupLen(h *receiverHandler) int {
+	h.dedupMu.Lock()
+	defer h.dedupMu.Unlock()
+	return len(h.dedup)
+}
+
+func TestHandlerDeduplicatesDelivery(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+
+	secret := []byte("dedup-secret")
+	now := fixedNow()
+	body := `{"event":"created"}`
+	timestamp := timestampFor(now)
+
+	h := testHandler(secret, http.StatusInternalServerError, 0, logger, now).(*receiverHandler)
+
+	first := serve(h, signedRequest(body, secret, timestamp))
+	if first.Code != http.StatusInternalServerError {
+		t.Fatalf("first status = %d, want %d", first.Code, http.StatusInternalServerError)
+	}
+
+	second := serve(h, signedRequest(body, secret, timestamp))
+	if second.Code != http.StatusOK {
+		t.Fatalf("duplicate status = %d, want %d", second.Code, http.StatusOK)
+	}
+
+	if got := dedupLen(h); got != 1 {
+		t.Fatalf("dedup entries = %d, want 1", got)
+	}
+
+	logged := logs.String()
+	if count := strings.Count(logged, `"msg":"webhook received"`); count != 1 {
+		t.Fatalf("webhook received logs = %d, want 1: %s", count, logged)
+	}
+	if count := strings.Count(logged, `"msg":"webhook duplicate"`); count != 1 {
+		t.Fatalf("webhook duplicate logs = %d, want 1: %s", count, logged)
+	}
+
+	var duplicateLine string
+	for _, line := range strings.Split(logged, "\n") {
+		if strings.Contains(line, `"msg":"webhook duplicate"`) {
+			duplicateLine = line
+		}
+	}
+	for _, want := range []string{
+		`"delivery_id":"delivery-123"`,
+		`"attempt":"3"`,
+		`"duplicate":true`,
+		`"original_status":500`,
+	} {
+		if !strings.Contains(duplicateLine, want) {
+			t.Fatalf("duplicate log does not contain %q: %s", want, duplicateLine)
+		}
+	}
+
+	req := signedRequest(body, secret, timestamp)
+	signature := req.Header.Get(webhook.HeaderSignature)
+	for _, forbidden := range []string{string(secret), signature, "body-marker", body, "body_bytes", "timestamp"} {
+		if strings.Contains(duplicateLine, forbidden) {
+			t.Fatalf("duplicate log contains forbidden value %q: %s", forbidden, duplicateLine)
+		}
+	}
+}
+
+func TestHandlerDedupTTLExpiry(t *testing.T) {
+	secret := []byte("dedup-ttl-secret")
+	body := `{"event":"created"}`
+	current := fixedNow()
+
+	h := testHandler(secret, http.StatusInternalServerError, 0, nil, current).(*receiverHandler)
+	h.dedupTTL = time.Minute
+	h.now = func() time.Time { return current }
+
+	first := serve(h, signedRequest(body, secret, timestampFor(current)))
+	if first.Code != http.StatusInternalServerError {
+		t.Fatalf("first status = %d, want %d", first.Code, http.StatusInternalServerError)
+	}
+
+	duplicate := serve(h, signedRequest(body, secret, timestampFor(current)))
+	if duplicate.Code != http.StatusOK {
+		t.Fatalf("duplicate status = %d, want %d", duplicate.Code, http.StatusOK)
+	}
+
+	current = current.Add(h.dedupTTL + time.Second)
+	afterExpiry := serve(h, signedRequest(body, secret, timestampFor(current)))
+	if afterExpiry.Code != http.StatusInternalServerError {
+		t.Fatalf("status after expiry = %d, want %d", afterExpiry.Code, http.StatusInternalServerError)
+	}
+
+	if got := dedupLen(h); got != 1 {
+		t.Fatalf("dedup entries = %d, want 1", got)
+	}
+}
+
+func TestHandlerDedupCapacityEviction(t *testing.T) {
+	secret := []byte("dedup-capacity-secret")
+	body := `{"event":"created"}`
+	current := fixedNow()
+
+	h := testHandler(secret, http.StatusInternalServerError, 0, nil, current).(*receiverHandler)
+	h.dedupMaxEntries = 2
+	h.now = func() time.Time { return current }
+
+	for i, id := range []string{"delivery-1", "delivery-2", "delivery-3"} {
+		current = fixedNow().Add(time.Duration(i) * time.Second)
+		req := signedRequest(body, secret, timestampFor(current))
+		req.Header.Set(webhook.HeaderDelivery, id)
+
+		rec := serve(h, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("%s status = %d, want %d", id, rec.Code, http.StatusInternalServerError)
+		}
+		if got := dedupLen(h); got > h.dedupMaxEntries {
+			t.Fatalf("dedup entries = %d, want at most %d", got, h.dedupMaxEntries)
+		}
+	}
+
+	if got := dedupLen(h); got != 2 {
+		t.Fatalf("dedup entries = %d, want 2", got)
+	}
+
+	current = fixedNow().Add(4 * time.Second)
+	evicted := signedRequest(body, secret, timestampFor(current))
+	evicted.Header.Set(webhook.HeaderDelivery, "delivery-1")
+	if rec := serve(h, evicted); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("evicted delivery status = %d, want %d", rec.Code, http.StatusInternalServerError)
+	}
+
+	kept := signedRequest(body, secret, timestampFor(current))
+	kept.Header.Set(webhook.HeaderDelivery, "delivery-3")
+	if rec := serve(h, kept); rec.Code != http.StatusOK {
+		t.Fatalf("kept delivery status = %d, want %d", rec.Code, http.StatusOK)
+	}
+
+	if got := dedupLen(h); got != 2 {
+		t.Fatalf("dedup entries = %d, want 2", got)
+	}
+}
+
+func TestHandlerEmptyDeliveryIDNotDeduped(t *testing.T) {
+	secret := []byte("dedup-empty-secret")
+	now := fixedNow()
+	body := `{"event":"created"}`
+
+	h := testHandler(secret, http.StatusInternalServerError, 0, nil, now).(*receiverHandler)
+
+	for _, id := range []string{"", "   "} {
+		req := signedRequest(body, secret, timestampFor(now))
+		req.Header.Set(webhook.HeaderDelivery, id)
+
+		rec := serve(h, req)
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status for delivery %q = %d, want %d", id, rec.Code, http.StatusInternalServerError)
+		}
+	}
+
+	if got := dedupLen(h); got != 0 {
+		t.Fatalf("dedup entries = %d, want 0", got)
+	}
+}
+
+func TestHandlerDedupConcurrent(t *testing.T) {
+	const requests = 10
+
+	secret := []byte("dedup-concurrent-secret")
+	now := fixedNow()
+	body := `{"event":"created"}`
+	timestamp := timestampFor(now)
+
+	h := testHandler(secret, http.StatusInternalServerError, 0, nil, now).(*receiverHandler)
+
+	codes := make([]int, requests)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+
+	wg.Add(requests)
+	for i := range requests {
+		go func(index int) {
+			defer wg.Done()
+			<-start
+			codes[index] = serve(h, signedRequest(body, secret, timestamp)).Code
+		}(i)
+	}
+
+	close(start)
+	wg.Wait()
+
+	statusCounts := make(map[int]int, len(codes))
+	for _, code := range codes {
+		statusCounts[code]++
+	}
+
+	if got := statusCounts[http.StatusInternalServerError]; got != 1 {
+		t.Fatalf("status %d count = %d, want 1: %v", http.StatusInternalServerError, got, statusCounts)
+	}
+	if got := statusCounts[http.StatusOK]; got != requests-1 {
+		t.Fatalf("status %d count = %d, want %d: %v", http.StatusOK, got, requests-1, statusCounts)
+	}
+	if got := dedupLen(h); got != 1 {
+		t.Fatalf("dedup entries = %d, want 1", got)
 	}
 }

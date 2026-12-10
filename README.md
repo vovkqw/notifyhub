@@ -58,6 +58,14 @@ make replay ARGS='--channel email --limit 10 --notification <id> --reason "provi
 
 `--limit` задаёт максимум обработанных сообщений (по умолчанию 10, от 1 до 1000). Worker можно не останавливать.
 
+## Гарантии доставки
+
+Доставка at-least-once, не exactly-once. `message_id` из outbox - это delivery ID: он не меняется через retry и DLQ. Email `Message-ID` имеет вид `<delivery-id@notifyhub.local>`, webhook передаёт тот же ID в `X-NotifyHub-Delivery`.
+
+Если провайдер принял отправку, а процесс упал до commit результата, сообщение будет отправлено повторно с тем же delivery ID. Получатель дедуплицирует по этому ID: для webhook - по заголовку, для email - по `Message-ID`. Replay из DLQ осознанно создаёт новый delivery ID.
+
+Демо-приёмник `tools/webhook-receiver` дедуплицирует подписанные запросы по `X-NotifyHub-Delivery`: хранит in-memory map, где ключ - delivery ID, значение - последний сконфигурированный `STATUS`; TTL 1 час, максимум 10000 записей, при переполнении вытесняется самая старая. Повтор сразу получает `200` без задержки и обработки, даже если первый ответ был `4xx`/`5xx`; тело, секрет и подпись в логи не попадают.
+
 ## Требования
 
 Go 1.27, Docker Desktop с Docker Compose, GNU make.
@@ -208,4 +216,4 @@ make down-v
 
 `make down` останавливает контейнеры и сохраняет данные. `make down-v` удаляет контейнеры и volume. `make down -v` не работает: GNU make перехватывает `-v` как свой флаг; используйте `make down-v`.
 
-`make sqlc` генерирует typed-запросы из `internal/store/queries`, `make proto` проверяет proto-контракты и генерирует код в `gen`. Документация: [SPEC.md](docs/SPEC.md), [DECISIONS.md](docs/DECISIONS.md), [QUEUES.md](docs/QUEUES.md), [EMAIL.md](docs/EMAIL.md), [WEBHOOK.md](docs/WEBHOOK.md).
+`make sqlc` генерирует typed-запросы из `internal/store/queries`, `make proto` проверяет proto-контракты и генерирует код в `gen`. Документация: [SPEC.md](docs/SPEC.md), [DECISIONS.md](docs/DECISIONS.md), [RUNBOOK.md](docs/RUNBOOK.md), [QUEUES.md](docs/QUEUES.md), [EMAIL.md](docs/EMAIL.md), [WEBHOOK.md](docs/WEBHOOK.md).

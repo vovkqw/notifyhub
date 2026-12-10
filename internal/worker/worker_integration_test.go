@@ -447,6 +447,30 @@ func newRecordingEmailSender(result email.Result, err error) *recordingEmailSend
 	return &recordingEmailSender{result: result, err: err}
 }
 
+// concurrentEmailSender считает вызовы и удерживает advisory lock отправкой.
+type concurrentEmailSender struct {
+	calls atomic.Int32
+	delay time.Duration
+}
+
+func (s *concurrentEmailSender) Send(
+	ctx context.Context,
+	_ email.EmailMessage,
+) (email.Result, error) {
+	s.calls.Add(1)
+	if s.delay > 0 {
+		timer := time.NewTimer(s.delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return email.Result{}, ctx.Err()
+		}
+	}
+
+	return email.Result{ProviderStatus: 250}, nil
+}
+
 func (s *recordingEmailSender) Send(
 	_ context.Context,
 	message email.EmailMessage,
@@ -813,8 +837,11 @@ func TestWorkerIntegrationRabbitMQEmailSuccessAndDuplicate(t *testing.T) {
 	if len(emailMessages) != 1 {
 		t.Fatalf("email calls = %d, want 1", len(emailMessages))
 	}
-	if want := email.NewMessageID(notificationID); emailMessages[0].MessageID != want {
+	if want := email.NewMessageID(message.MessageID); emailMessages[0].MessageID != want {
 		t.Errorf("email Message-ID = %q, want %q", emailMessages[0].MessageID, want)
+	}
+	if emailMessages[0].NotificationID != notificationID {
+		t.Errorf("email notification ID = %s, want %s", emailMessages[0].NotificationID, notificationID)
 	}
 	if webhookCalls := webhookSender.snapshot(); len(webhookCalls) != 0 {
 		t.Errorf("webhook calls = %d, want 0", len(webhookCalls))
@@ -991,8 +1018,18 @@ func TestWorkerIntegrationRabbitMQTransientRetryToDead(t *testing.T) {
 		t.Errorf("header %s = %v, want %s", broker.HeaderNotificationID, got, notificationID)
 	}
 
-	if calls := emailSender.snapshot(); len(calls) != 5 {
-		t.Errorf("email calls = %d, want 5", len(calls))
+	emailCalls := emailSender.snapshot()
+	if len(emailCalls) != 5 {
+		t.Errorf("email calls = %d, want 5", len(emailCalls))
+	}
+	for index, call := range emailCalls {
+		if want := email.NewMessageID(message.MessageID); call.MessageID != want {
+			t.Errorf("attempt %d email Message-ID = %q, want %q", index+1, call.MessageID, want)
+		}
+		if call.NotificationID != notificationID {
+			t.Errorf("attempt %d email notification ID = %s, want %s",
+				index+1, call.NotificationID, notificationID)
+		}
 	}
 
 	waitMetricCounterDelta(t, "retry_scheduled_total", "channel", string(notification.ChannelEmail),
@@ -1117,6 +1154,74 @@ func TestWorkerIntegrationDirectHandleDisabledWebhookAndCanceled(t *testing.T) {
 	}
 	if calls := publisher.snapshot(); len(calls) != 1 {
 		t.Errorf("publisher calls after canceled notification = %d, want 1 disabled webhook dlq", len(calls))
+	}
+}
+
+func TestWorkerIntegrationConcurrentDuplicatesOneProviderCall(t *testing.T) {
+	fixture := setupWorkerIntegration(t)
+	ctx := context.Background()
+
+	notificationID := createNotification(t, fixture, notificationSpec{})
+	emailSender := &concurrentEmailSender{delay: 100 * time.Millisecond}
+	webhookSender := newRecordingWebhookSender()
+	publisher := newRecordingPublisher()
+	service := newWorkerService(t, fixture, emailSender, webhookSender, publisher)
+
+	message := broker.Message{
+		Version:        broker.MessageVersion,
+		MessageID:      uuid.New(),
+		NotificationID: notificationID,
+		Channel:        notification.ChannelEmail,
+		Attempt:        1,
+	}
+
+	const duplicates = 10
+	delivery := directDelivery(t, message)
+	start := make(chan struct{})
+	errCh := make(chan error, duplicates)
+	outcomeCh := make(chan broker.Outcome, duplicates)
+
+	var wg sync.WaitGroup
+	for range duplicates {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			outcome, err := service.Handle(ctx, delivery)
+			outcomeCh <- outcome
+			errCh <- err
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+	close(outcomeCh)
+
+	for err := range errCh {
+		if err != nil {
+			t.Errorf("Handle() error = %v", err)
+		}
+	}
+	for outcome := range outcomeCh {
+		if outcome != broker.Ack {
+			t.Errorf("Handle() outcome = %v, want Ack", outcome)
+		}
+	}
+
+	if calls := emailSender.calls.Load(); calls != 1 {
+		t.Errorf("email provider calls = %d, want 1", calls)
+	}
+
+	state := readNotificationState(t, fixture.pool, notificationID)
+	if state.Status != notification.StatusDelivered {
+		t.Errorf("status = %q, want %q", state.Status, notification.StatusDelivered)
+	}
+	if state.Attempts != 1 {
+		t.Errorf("attempts = %d, want 1", state.Attempts)
+	}
+	if state.AttemptRows != 1 {
+		t.Errorf("notification_attempts rows = %d, want 1", state.AttemptRows)
 	}
 }
 

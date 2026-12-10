@@ -364,8 +364,11 @@ func TestHandleEmailSuccess(t *testing.T) {
 	if sent.TextBody != "Hi Ada, payload name: Ada" {
 		t.Errorf("email body = %q, want rendered body", sent.TextBody)
 	}
-	if sent.MessageID != email.NewMessageID(current.ID) {
-		t.Errorf("email message ID = %q, want %q", sent.MessageID, email.NewMessageID(current.ID))
+	if sent.NotificationID != current.ID {
+		t.Errorf("email notification ID = %s, want %s", sent.NotificationID, current.ID)
+	}
+	if sent.MessageID != email.NewMessageID(message.MessageID) {
+		t.Errorf("email message ID = %q, want %q", sent.MessageID, email.NewMessageID(message.MessageID))
 	}
 	if !sender.hasDeadline {
 		t.Error("email sender context has no deadline")
@@ -465,6 +468,15 @@ func TestHandleEmailTransient(t *testing.T) {
 	afterRetry := counterValue(t, retryScheduledTotal.WithLabelValues(string(notification.ChannelEmail)))
 	if afterRetry-beforeRetry != 1 {
 		t.Errorf("retry_scheduled_total delta = %v, want 1", afterRetry-beforeRetry)
+	}
+	if len(sender.messages) != 1 {
+		t.Fatalf("email messages = %d, want 1", len(sender.messages))
+	}
+	if sender.messages[0].MessageID != email.NewMessageID(message.MessageID) {
+		t.Errorf("email Message-ID = %q, want %q",
+			sender.messages[0].MessageID,
+			email.NewMessageID(message.MessageID),
+		)
 	}
 }
 
@@ -879,6 +891,55 @@ func TestHandleSaveResultError(t *testing.T) {
 	}
 	if publisher.calls != 0 {
 		t.Errorf("retry publishes = %d, want 0", publisher.calls)
+	}
+}
+
+func TestCrashWindowAfterSendBeforeSaveAllowsDuplicate(t *testing.T) {
+	repo := newFakeRepository()
+	current := emailNotification()
+	repo.notifications[current.ID] = current
+	repo.templates["welcome"] = notification.Template{
+		Slug:    "welcome",
+		Subject: "Hello {{.name}}",
+		Body:    "Hi {{.name}}",
+	}
+	repo.saveErr = errors.New("database unavailable")
+
+	sender := &fakeEmailSender{result: email.Result{ProviderStatus: 250}}
+	publisher := &fakePublisher{}
+	service := newTestService(t, repo, sender, nil, publisher, Config{})
+
+	message := testMessage(notification.ChannelEmail, 1)
+	delivery := testDelivery(t, message, "")
+
+	if _, err := service.Handle(context.Background(), delivery); err == nil {
+		t.Fatal("first Handle error = nil, want save error")
+	}
+	if sender.calls != 1 {
+		t.Fatalf("email calls after failed save = %d, want 1", sender.calls)
+	}
+
+	// Падение после отправки до commit оставляет окно дубля: провайдер
+	// вызывается повторно, получатель дедуплицирует по delivery ID.
+	repo.saveErr = nil
+	outcome, err := service.Handle(context.Background(), delivery)
+	if err != nil {
+		t.Fatalf("second Handle: %v", err)
+	}
+	if outcome != broker.Ack {
+		t.Fatalf("second Handle outcome = %v, want Ack", outcome)
+	}
+	if sender.calls != 2 {
+		t.Errorf("email calls after redelivery = %d, want 2", sender.calls)
+	}
+	if sender.messages[0].MessageID != sender.messages[1].MessageID {
+		t.Errorf("Message-ID changed after redelivery: %q != %q",
+			sender.messages[0].MessageID,
+			sender.messages[1].MessageID,
+		)
+	}
+	if len(repo.saveResults) != 2 {
+		t.Errorf("saved attempts = %d, want 2", len(repo.saveResults))
 	}
 }
 

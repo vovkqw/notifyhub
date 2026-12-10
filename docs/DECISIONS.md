@@ -24,33 +24,33 @@
 
 ## ADR-3. Transactional outbox
 
-**Контекст.** API и worker не должны писать в PostgreSQL и RabbitMQ по отдельности: расхождение возможно не только на create, но и на retry/DLQ.
+**Контекст.** Запись в PostgreSQL и RabbitMQ не атомарна: расхождение возможно на create, retry и DLQ.
 
-**Решение.** Outbox - единственный путь в брокер. API пишет `notifications`, `idempotency_keys` и `outbox(delivery)` одной транзакцией. Worker пишет attempt, статус и `outbox(retry|dlq)` одной транзакцией. Relay читает все события и публикует с confirm; ни API, ни worker не публикуют напрямую.
+**Решение.** API пишет `notifications`, `idempotency_keys` и `outbox(delivery)` одной транзакцией; relay читает outbox и публикует delivery-события с confirm. Worker сохраняет attempt и статус одной транзакцией, затем публикует retry или DLQ напрямую в брокер и ждёт publisher confirm. Для retry и DLQ ack исходного сообщения - только после commit и успешной публикации.
 
 **Альтернативы.** Dual-write; компенсационная джоба; CDC/Debezium.
 
-**Последствия.** `outbox.id` - ключ события; `outbox.message_id` - delivery ID, повторяется в retry/DLQ и не имеет unique. Ack - после commit. Нужны claim/lease, backoff, janitor и дедупликация на worker.
+**Последствия.** `outbox.id` - ключ события; `outbox.message_id` - delivery ID, повторяется в retry/DLQ и не имеет unique. Нужны claim/lease, backoff, janitor и дедупликация на worker. Падение после сохранения результата до публикации retry/DLQ оставляет сообщение unacked; после перезапуска оно обрабатывается повторно с тем же delivery ID.
 
 ## ADR-4. TTL retry вместо плагина и nack
 
 **Контекст.** Retry не должен крутиться горячим циклом и не должен требовать отдельного брокера или плагина.
 
-**Решение.** Quorum-очереди с `x-message-ttl` и DLX обратно в delivery. Задержки 5s / 30s / 2m / 10m. Worker пишет `outbox(retry)` в транзакции, relay публикует событие в нужную TTL-очередь. `nack(requeue=true)` для retry не используется.
+**Решение.** Quorum-очереди с `x-message-ttl` и DLX обратно в delivery. Задержки 5s / 30s / 2m / 10m. Worker сохраняет attempt и статус, затем публикует retry напрямую в `notify.retry` с routing key `retry.<channel>.<delay>`; ack - после publisher confirm. `nack(requeue=true)` для retry не используется.
 
 **Альтернативы.** `rabbitmq_delayed_message_exchange`; `nack(requeue=true)`; планировщик в PostgreSQL.
 
-**Последствия.** Одна очередь на канал и задержку; набор задержек должен совпадать у всех сервисов; retry-событие переживает падение worker; TTL и DLQ проверяются интеграционно.
+**Последствия.** Одна очередь на канал и задержку; набор задержек должен совпадать у всех сервисов; падение после commit до публикации retry приводит к повторной обработке с тем же delivery ID; TTL и DLQ проверяются интеграционно.
 
 ## ADR-5. At-least-once и delivery ID
 
-**Контекст.** Внешний SMTP или HTTP не даёт exactly-once: падение после отправки до commit неизбежно оставляет окно дубля.
+**Контекст.** Внешний SMTP или HTTP не даёт exactly-once: если провайдер принял отправку, а процесс упал до commit результата, повторная доставка неизбежна. Это окно неустранимо на стороне отправителя.
 
-**Решение.** Гарантия at-least-once. `message_id` из outbox - delivery ID; он стабилен через retry и повторяется в outbox-событиях `retry`/`dlq`. Email `Message-ID` и `X-NotifyHub-Delivery` используют его. Replay создаёт новый ID осознанно. Получатель дедуплицирует по delivery ID.
+**Решение.** Гарантия at-least-once, не exactly-once. `message_id` из outbox - delivery ID; он стабилен через retry и DLQ, включая повторную отправку после crash-window. Email `Message-ID` строится из delivery ID как `<delivery-id@notifyhub.local>`, а notification ID передаётся провайдеру отдельно для логов; webhook передаёт тот же delivery ID в `X-NotifyHub-Delivery`. Replay создаёт новый delivery ID осознанно: это новая доставка, а не продолжение старой. Получатель дедуплицирует по delivery ID.
 
 **Альтернативы.** Обещать exactly-once; хранить подтверждение провайдера - не решает окно полностью.
 
-**Последствия.** Crash-window документируется и тестируется; для email дедупликация зависит от получателя; для webhook обязательна дедупликация по заголовку.
+**Последствия.** Crash-window документируется и тестируется; для email дедупликация зависит от получателя; для webhook обязательна дедупликация по заголовку. Демо-приёмник дедуплицирует по `X-NotifyHub-Delivery` и хранит статус первой обработки in-memory.
 
 ## ADR-6. Idempotency в PostgreSQL
 

@@ -23,10 +23,11 @@ const (
 //
 //nolint:revive // EmailMessage - имя публичного API.
 type EmailMessage struct {
-	To        string
-	Subject   string
-	TextBody  string
-	MessageID string
+	To             string
+	Subject        string
+	TextBody       string
+	NotificationID uuid.UUID
+	MessageID      string
 }
 
 // Result - итог отправки через провайдера.
@@ -40,9 +41,9 @@ type Sender interface {
 	Send(ctx context.Context, message EmailMessage) (Result, error)
 }
 
-// NewMessageID строит стабильный Message-ID для notification ID.
-func NewMessageID(notificationID uuid.UUID) string {
-	return "<" + notificationID.String() + messageIDSeparator + MessageIDDomain + ">"
+// NewMessageID строит стабильный Message-ID для delivery ID.
+func NewMessageID(deliveryID uuid.UUID) string {
+	return "<" + deliveryID.String() + messageIDSeparator + MessageIDDomain + ">"
 }
 
 // SanitizeSubject удаляет CR/LF, обрезает пробелы и ограничивает тему
@@ -57,8 +58,8 @@ func SanitizeSubject(subject string) string {
 	return string(runes[:MaxSubjectRunes])
 }
 
-// NotificationIDFromMessageID извлекает notification ID из Message-ID.
-func NotificationIDFromMessageID(messageID string) (uuid.UUID, bool) {
+// DeliveryIDFromMessageID извлекает delivery ID из Message-ID.
+func DeliveryIDFromMessageID(messageID string) (uuid.UUID, bool) {
 	value := strings.TrimSpace(messageID)
 	value = strings.Trim(value, "<>")
 	value = strings.TrimSpace(value)
@@ -76,4 +77,11 @@ func NotificationIDFromMessageID(messageID string) (uuid.UUID, bool) {
 		return uuid.Nil, false
 	}
 	return id, true
+}
+
+// NotificationIDFromMessageID оставлен для совместимости со старым API.
+//
+// Deprecated: используйте DeliveryIDFromMessageID.
+func NotificationIDFromMessageID(messageID string) (uuid.UUID, bool) {
+	return DeliveryIDFromMessageID(messageID)
 }
