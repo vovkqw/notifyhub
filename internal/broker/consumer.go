@@ -42,16 +42,21 @@ func (o Outcome) String() string {
 // Handler - функция обработки одной доставки.
 type Handler func(ctx context.Context, d amqp091.Delivery) Outcome
 
+// ErrorHandler - функция обработки одной доставки с возвратом ошибки.
+// При ошибке доставка не подтверждается и остаётся необработанной.
+type ErrorHandler func(ctx context.Context, d amqp091.Delivery) (Outcome, error)
+
 // Consumer - потребитель одной очереди со своим каналом и prefetch.
 // Экземпляр рассчитан на один канал и один вызов Run.
 type Consumer struct {
-	channel    *amqp091.Channel
-	handler    Handler
-	logger     *slog.Logger
-	tag        string
-	deliveries <-chan amqp091.Delivery
-	cancels    <-chan string
-	closes     <-chan *amqp091.Error
+	channel      *amqp091.Channel
+	handler      Handler
+	errorHandler ErrorHandler
+	logger       *slog.Logger
+	tag          string
+	deliveries   <-chan amqp091.Delivery
+	cancels      <-chan string
+	closes       <-chan *amqp091.Error
 
 	stop       chan struct{}
 	done       chan struct{}
@@ -72,6 +77,29 @@ func NewConsumer(
 	handler Handler,
 	logger *slog.Logger,
 ) (*Consumer, error) {
+	return newConsumer(conn, queue, prefetch, handler, nil, logger)
+}
+
+// NewConsumerWithError создаёт потребителя с обработчиком, возвращающим ошибку.
+func NewConsumerWithError(
+	conn *Connection,
+	queue string,
+	prefetch int,
+	handler ErrorHandler,
+	logger *slog.Logger,
+) (*Consumer, error) {
+	return newConsumer(conn, queue, prefetch, nil, handler, logger)
+}
+
+// newConsumer создаёт потребителя с одним из обработчиков.
+func newConsumer(
+	conn *Connection,
+	queue string,
+	prefetch int,
+	handler Handler,
+	errorHandler ErrorHandler,
+	logger *slog.Logger,
+) (*Consumer, error) {
 	if conn == nil {
 		return nil, fmt.Errorf("%w: connection is nil", ErrInvalidArgument)
 	}
@@ -85,7 +113,7 @@ func NewConsumer(
 			math.MaxUint16,
 		)
 	}
-	if handler == nil {
+	if handler == nil && errorHandler == nil {
 		return nil, fmt.Errorf("%w: handler is nil", ErrInvalidArgument)
 	}
 	if conn.IsClosed() {
@@ -116,15 +144,16 @@ func NewConsumer(
 	}
 
 	return &Consumer{
-		channel:    channel,
-		handler:    handler,
-		logger:     logger,
-		tag:        tag,
-		deliveries: deliveries,
-		cancels:    channel.NotifyCancel(make(chan string, 1)),
-		closes:     channel.NotifyClose(make(chan *amqp091.Error, 1)),
-		stop:       make(chan struct{}),
-		done:       make(chan struct{}),
+		channel:      channel,
+		handler:      handler,
+		errorHandler: errorHandler,
+		logger:       logger,
+		tag:          tag,
+		deliveries:   deliveries,
+		cancels:      channel.NotifyCancel(make(chan string, 1)),
+		closes:       channel.NotifyClose(make(chan *amqp091.Error, 1)),
+		stop:         make(chan struct{}),
+		done:         make(chan struct{}),
 	}, nil
 }
 
@@ -219,7 +248,20 @@ func (c *Consumer) Close() error {
 // process обрабатывает доставку и подтверждает её без requeue.
 func (c *Consumer) process(ctx context.Context, delivery amqp091.Delivery) error {
 	started := time.Now()
-	outcome := c.invokeHandler(ctx, delivery)
+	var (
+		outcome    Outcome
+		handlerErr error
+	)
+	if c.errorHandler != nil {
+		outcome, handlerErr = c.invokeErrorHandler(ctx, delivery)
+		if handlerErr != nil {
+			observeConsume("error")
+			c.logHandlerError(ctx, delivery, handlerErr)
+			return handlerErr
+		}
+	} else {
+		outcome = c.invokeHandler(ctx, delivery)
+	}
 	if outcome != Ack && outcome != NackDrop {
 		c.logger.WarnContext(ctx, "consumer invalid handler outcome",
 			slog.Int("outcome", int(outcome)),
@@ -258,23 +300,68 @@ func (c *Consumer) process(ctx context.Context, delivery amqp091.Delivery) error
 func (c *Consumer) invokeHandler(ctx context.Context, delivery amqp091.Delivery) (outcome Outcome) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			logger := c.logger
-			if logger == nil {
-				logger = slog.New(slog.DiscardHandler)
-			}
-			metadata := deliveryMetadataFrom(delivery)
-			logger.ErrorContext(ctx, "consumer panic recovered",
-				slog.String("message_id", metadata.messageID),
-				slog.String("notification_id", metadata.notificationID),
-				slog.String("channel", metadata.channel),
-				slog.Int("attempt", metadata.attempt),
-				slog.String("panic_type", fmt.Sprintf("%T", recovered)),
-			)
+			c.logRecoveredPanic(ctx, delivery, recovered)
 			outcome = NackDrop
 		}
 	}()
 
 	return c.handler(ctx, delivery)
+}
+
+// invokeErrorHandler вызывает обработчик ошибок, превращая панику в NackDrop.
+func (c *Consumer) invokeErrorHandler(
+	ctx context.Context,
+	delivery amqp091.Delivery,
+) (outcome Outcome, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			c.logRecoveredPanic(ctx, delivery, recovered)
+			outcome = NackDrop
+			err = nil
+		}
+	}()
+
+	return c.errorHandler(ctx, delivery)
+}
+
+// logRecoveredPanic пишет метаданные и тип паники без значения.
+func (c *Consumer) logRecoveredPanic(
+	ctx context.Context,
+	delivery amqp091.Delivery,
+	recovered any,
+) {
+	logger := c.logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	metadata := deliveryMetadataFrom(delivery)
+	logger.ErrorContext(ctx, "consumer panic recovered",
+		slog.String("message_id", metadata.messageID),
+		slog.String("notification_id", metadata.notificationID),
+		slog.String("channel", metadata.channel),
+		slog.Int("attempt", metadata.attempt),
+		slog.String("panic_type", fmt.Sprintf("%T", recovered)),
+	)
+}
+
+// logHandlerError пишет метаданные и текст ошибки обработчика без тела.
+func (c *Consumer) logHandlerError(
+	ctx context.Context,
+	delivery amqp091.Delivery,
+	handlerErr error,
+) {
+	logger := c.logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	metadata := deliveryMetadataFrom(delivery)
+	logger.ErrorContext(ctx, "consumer handler error",
+		slog.String("message_id", metadata.messageID),
+		slog.String("notification_id", metadata.notificationID),
+		slog.String("channel", metadata.channel),
+		slog.Int("attempt", metadata.attempt),
+		slog.String("error", handlerErr.Error()),
+	)
 }
 
 // logDelivery пишет метаданные доставки без тела и карты заголовков.

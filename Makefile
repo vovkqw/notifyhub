@@ -15,10 +15,11 @@ LDFLAGS := -X github.com/vovkqw/notifyhub/internal/version.Version=$(VERSION)
 help: ## Показать цели
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
 
-build: ## Собрать api, outbox и migrate
+build: ## Собрать api, outbox, worker и migrate
 	mkdir -p bin
 	$(GO) build -ldflags "$(LDFLAGS)" -o bin/api ./cmd/api
 	$(GO) build -ldflags "$(LDFLAGS)" -o bin/outbox ./cmd/outbox
+	$(GO) build -ldflags "$(LDFLAGS)" -o bin/worker ./cmd/worker
 	$(GO) build -ldflags "$(LDFLAGS)" -o bin/migrate ./cmd/migrate
 
 test: ## Запустить unit-тесты

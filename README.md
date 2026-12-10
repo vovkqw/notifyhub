@@ -33,6 +33,15 @@ METRICS_ADDR=:9192 go run ./cmd/outbox
 
 При запуске рядом с API задайте outbox другой `METRICS_ADDR`, чтобы не конфликтовать за порт. `SIGTERM` завершает relay после текущей пачки; janitor раз в минуту очищает зависшие claim и устаревшие записи.
 
+Отдельный процесс worker забирает доставки из очередей email и webhook:
+
+```sh
+set -a; . ./.env; set +a
+METRICS_ADDR=:9193 go run ./cmd/worker
+```
+
+`WORKER_CONCURRENCY` задаёт число независимых потребителей на каждый канал. `SIGTERM` прекращает приём новых доставок; неподтверждённые сообщения возвращаются в очередь после закрытия каналов потребителей.
+
 ## Требования
 
 Go 1.27, Docker Desktop с Docker Compose, GNU make.

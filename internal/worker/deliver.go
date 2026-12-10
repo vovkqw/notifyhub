@@ -1,0 +1,627 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+	"github.com/rabbitmq/amqp091-go"
+
+	"github.com/vovkqw/notifyhub/internal/broker"
+	"github.com/vovkqw/notifyhub/internal/notification"
+	"github.com/vovkqw/notifyhub/internal/provider/email"
+	"github.com/vovkqw/notifyhub/internal/provider/webhook"
+	"github.com/vovkqw/notifyhub/internal/secretbox"
+	"github.com/vovkqw/notifyhub/internal/template"
+)
+
+const (
+	defaultDeliveryTimeout = 15 * time.Second
+	defaultRetryDelay      = 5 * time.Second
+	maxErrorBytes          = 1024
+	emptyWebhookBody       = "{}"
+	redactedValue          = "[REDACTED]"
+)
+
+// EmailSender отправляет одно email-сообщение.
+type EmailSender interface {
+	Send(ctx context.Context, message email.EmailMessage) (email.Result, error)
+}
+
+// WebhookSender отправляет одно webhook-сообщение.
+type WebhookSender interface {
+	Send(ctx context.Context, message webhook.WebhookMessage) (webhook.Result, error)
+}
+
+// Publisher публикует сообщение доставки или повтора.
+type Publisher interface {
+	PublishMessage(ctx context.Context, exchange, routingKey string, message broker.Message, traceparent, lastError string) error
+}
+
+// Config - настройки обработчика доставки.
+type Config struct {
+	DeliveryTimeout  time.Duration
+	RetryDelay       time.Duration
+	WebhookSecretKey []byte
+	Logger           *slog.Logger
+}
+
+// Service доставляет уведомления и сохраняет результаты попыток.
+type Service struct {
+	repo             Repository
+	emailSender      EmailSender
+	webhookSender    WebhookSender
+	publisher        Publisher
+	deliveryTimeout  time.Duration
+	retryDelay       time.Duration
+	webhookSecretKey []byte
+	logger           *slog.Logger
+}
+
+// NewService проверяет зависимости и создаёт обработчик доставки.
+func NewService(
+	repo Repository,
+	emailSender EmailSender,
+	webhookSender WebhookSender,
+	publisher Publisher,
+	cfg Config,
+) (*Service, error) {
+	if repo == nil {
+		return nil, errors.New("worker: repository is nil")
+	}
+	if emailSender == nil {
+		return nil, errors.New("worker: email sender is nil")
+	}
+	if webhookSender == nil {
+		return nil, errors.New("worker: webhook sender is nil")
+	}
+	if publisher == nil {
+		return nil, errors.New("worker: publisher is nil")
+	}
+
+	deliveryTimeout := cfg.DeliveryTimeout
+	if deliveryTimeout < 0 {
+		return nil, errors.New("worker: delivery timeout must not be negative")
+	}
+	if deliveryTimeout == 0 {
+		deliveryTimeout = defaultDeliveryTimeout
+	}
+
+	retryDelay := cfg.RetryDelay
+	if retryDelay < 0 {
+		return nil, errors.New("worker: retry delay must not be negative")
+	}
+	if retryDelay == 0 {
+		retryDelay = defaultRetryDelay
+	}
+
+	if len(cfg.WebhookSecretKey) != secretbox.KeySize {
+		return nil, fmt.Errorf(
+			"worker: %w: webhook secret key length %d, want %d",
+			secretbox.ErrInvalidKey,
+			len(cfg.WebhookSecretKey),
+			secretbox.KeySize,
+		)
+	}
+
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+
+	return &Service{
+		repo:             repo,
+		emailSender:      emailSender,
+		webhookSender:    webhookSender,
+		publisher:        publisher,
+		deliveryTimeout:  deliveryTimeout,
+		retryDelay:       retryDelay,
+		webhookSecretKey: bytes.Clone(cfg.WebhookSecretKey),
+		logger:           logger,
+	}, nil
+}
+
+// Handle обрабатывает одну доставку из очереди.
+// При ошибке вызывающий код не должен подтверждать доставку.
+func (s *Service) Handle(ctx context.Context, delivery amqp091.Delivery) (outcome broker.Outcome, err error) {
+	defer func() {
+		recovered := recover()
+		if recovered == nil {
+			return
+		}
+
+		workerPanicTotal.Inc()
+		attrs := deliveryLogAttrs(delivery)
+		attrs = append(attrs, slog.String("panic_type", fmt.Sprintf("%T", recovered)))
+		s.logger.ErrorContext(ctx, "worker delivery panic recovered", attrs...)
+		outcome = broker.NackDrop
+		err = nil
+	}()
+
+	message, decodeErr := decodeDelivery(delivery.Body)
+	if decodeErr != nil {
+		attrs := deliveryLogAttrs(delivery)
+		attrs = append(attrs, slog.String("reason", decodeErr.Error()))
+		s.logger.WarnContext(ctx, "worker poison delivery", attrs...)
+		return broker.NackDrop, nil
+	}
+
+	traceparent := headerString(delivery.Headers, broker.HeaderTraceparent)
+	acquired, lockErr := s.repo.WithNotificationLock(
+		ctx,
+		message.NotificationID,
+		func(lockCtx context.Context) error {
+			return s.deliver(lockCtx, message, traceparent)
+		},
+	)
+	if lockErr != nil {
+		return broker.Ack, lockErr
+	}
+	if !acquired {
+		workerDuplicateTotal.Inc()
+		s.logMessage(ctx, slog.LevelInfo, "worker duplicate delivery skipped", message,
+			slog.String("reason", "lock_not_acquired"),
+		)
+		return broker.Ack, nil
+	}
+
+	return broker.Ack, nil
+}
+
+// decodeDelivery разбирает тело сообщения и проверяет обязательные поля.
+func decodeDelivery(body []byte) (broker.Message, error) {
+	var message broker.Message
+	if err := json.Unmarshal(body, &message); err != nil {
+		return broker.Message{}, fmt.Errorf("invalid message JSON: %w", err)
+	}
+	switch {
+	case message.NotificationID == uuid.Nil:
+		return broker.Message{}, errors.New("invalid notification id")
+	case message.MessageID == uuid.Nil:
+		return broker.Message{}, errors.New("invalid message id")
+	case !message.Channel.Valid():
+		return broker.Message{}, errors.New("invalid channel")
+	case message.Attempt < 1:
+		return broker.Message{}, errors.New("invalid attempt")
+	}
+
+	return message, nil
+}
+
+// deliver выполняет доставку под advisory lock и сохраняет результат попытки.
+func (s *Service) deliver(ctx context.Context, message broker.Message, traceparent string) error {
+	current, err := s.repo.GetNotification(ctx, message.NotificationID)
+	if err != nil {
+		if errors.Is(err, notification.ErrNotFound) {
+			s.logMessage(ctx, slog.LevelInfo, "worker notification skipped", message,
+				slog.String("reason", "notification_not_found"),
+			)
+			return nil
+		}
+
+		return fmt.Errorf("get notification %s: %w", message.NotificationID, err)
+	}
+
+	if current.Status.Terminal() {
+		s.logMessage(ctx, slog.LevelInfo, "worker notification skipped", message,
+			slog.String("status", string(current.Status)),
+			slog.String("reason", "terminal_status"),
+		)
+		return nil
+	}
+
+	attempt, transient, err := s.deliverAttempt(ctx, current, message)
+	if err != nil {
+		return err
+	}
+
+	if err := s.repo.SaveResult(ctx, attempt); err != nil {
+		if errors.Is(err, notification.ErrInvalidState) {
+			s.logMessage(ctx, slog.LevelInfo, "worker result skipped", message,
+				slog.String("status", string(attempt.Status)),
+				slog.String("reason", "invalid_state"),
+			)
+			return nil
+		}
+
+		return fmt.Errorf("save result for notification %s: %w", message.NotificationID, err)
+	}
+
+	observeDelivery(string(message.Channel), string(attempt.Outcome))
+	s.logAttempt(ctx, message, attempt)
+
+	if !transient {
+		return nil
+	}
+
+	if err := s.publishRetry(ctx, message, attempt, traceparent); err != nil {
+		return fmt.Errorf("publish retry for notification %s: %w", message.NotificationID, err)
+	}
+
+	return nil
+}
+
+// attemptOutcome - итог одной попытки до сохранения в репозиторий.
+type attemptOutcome struct {
+	Status         notification.Status
+	Outcome        notification.Outcome
+	ProviderStatus *int32
+	ErrorText      string
+	Transient      bool
+}
+
+// deliverAttempt выбирает провайдера и собирает результат попытки.
+func (s *Service) deliverAttempt(
+	ctx context.Context,
+	current notification.Notification,
+	message broker.Message,
+) (AttemptResult, bool, error) {
+	started := time.Now()
+	attempt := AttemptResult{
+		NotificationID: current.ID,
+		AttemptNo:      message.Attempt,
+		StartedAt:      started,
+	}
+
+	var (
+		result attemptOutcome
+		err    error
+	)
+	switch message.Channel {
+	case notification.ChannelEmail:
+		result, err = s.deliverEmail(ctx, current)
+	case notification.ChannelWebhook:
+		result, err = s.deliverWebhook(ctx, current, message)
+	default:
+		result = permanentOutcome("unsupported notification channel")
+	}
+	if err != nil {
+		return AttemptResult{}, false, err
+	}
+
+	finished := time.Now()
+	attempt.FinishedAt = finished
+	attempt.Duration = finished.Sub(started)
+	attempt.Status = result.Status
+	attempt.Outcome = result.Outcome
+	attempt.ProviderStatus = result.ProviderStatus
+	if result.ErrorText != "" {
+		text := truncateError(result.ErrorText)
+		attempt.Error = &text
+		attempt.LastError = &text
+	}
+
+	return attempt, result.Transient, nil
+}
+
+// deliverEmail рендерит шаблон и вызывает email-провайдера.
+func (s *Service) deliverEmail(
+	ctx context.Context,
+	current notification.Notification,
+) (attemptOutcome, error) {
+	if current.Email == nil || strings.TrimSpace(*current.Email) == "" {
+		return permanentOutcome("notification email is empty"), nil
+	}
+	if current.TemplateSlug == nil || strings.TrimSpace(*current.TemplateSlug) == "" {
+		return permanentOutcome("notification template slug is empty"), nil
+	}
+
+	slug := *current.TemplateSlug
+	tpl, err := s.repo.GetTemplate(ctx, slug)
+	if err != nil {
+		if errors.Is(err, notification.ErrNotFound) {
+			return permanentOutcome(fmt.Sprintf("template %q not found", slug)), nil
+		}
+
+		return attemptOutcome{}, fmt.Errorf("get template %q: %w", slug, err)
+	}
+
+	payload := make(map[string]any)
+	if len(bytes.TrimSpace(current.Payload)) > 0 {
+		if err := json.Unmarshal(current.Payload, &payload); err != nil {
+			return permanentOutcome(fmt.Sprintf("decode payload: %v", err)), nil
+		}
+	}
+
+	data := template.BuildData(payload, current.ID, *current.Email)
+	rendered, err := template.Render(tpl.Subject, tpl.Body, data)
+	if err != nil {
+		return permanentOutcome(fmt.Sprintf("render template: %v", err)), nil
+	}
+
+	message := email.EmailMessage{
+		To:        *current.Email,
+		Subject:   rendered.Subject,
+		TextBody:  rendered.Body,
+		MessageID: email.NewMessageID(current.ID),
+	}
+
+	providerCtx, cancel := context.WithTimeout(ctx, s.deliveryTimeout)
+	defer cancel()
+
+	result, sendErr := s.emailSender.Send(providerCtx, message)
+	providerStatus := statusPointer(result.ProviderStatus)
+	if sendErr == nil {
+		return successOutcome(providerStatus), nil
+	}
+
+	errorText := redactSensitive(
+		sendErr.Error(),
+		message.TextBody,
+		message.Subject,
+		message.To,
+		string(current.Payload),
+	)
+	if email.Classify(sendErr) == email.ClassPermanent {
+		return failedOutcome(errorText, providerStatus), nil
+	}
+
+	return transientOutcome(errorText, providerStatus), nil
+}
+
+// deliverWebhook расшифровывает секрет endpoint и вызывает webhook-провайдера.
+func (s *Service) deliverWebhook(
+	ctx context.Context,
+	current notification.Notification,
+	deliveryMessage broker.Message,
+) (attemptOutcome, error) {
+	if current.WebhookEndpointID == nil {
+		return permanentOutcome("notification webhook endpoint is empty"), nil
+	}
+
+	endpointID := *current.WebhookEndpointID
+	endpoint, err := s.repo.GetWebhookEndpoint(ctx, endpointID)
+	if err != nil {
+		if errors.Is(err, notification.ErrNotFound) {
+			return permanentOutcome(fmt.Sprintf("webhook endpoint %s not found", endpointID)), nil
+		}
+
+		return attemptOutcome{}, fmt.Errorf("get webhook endpoint %s: %w", endpointID, err)
+	}
+	if !endpoint.Enabled {
+		return permanentOutcome(fmt.Sprintf("webhook endpoint %s is disabled", endpointID)), nil
+	}
+
+	secretBytes, err := secretbox.Open(
+		s.webhookSecretKey,
+		endpoint.SecretNonce,
+		endpoint.SecretCiphertext,
+		endpoint.ID[:],
+	)
+	if err != nil {
+		return permanentOutcome(fmt.Sprintf("decrypt webhook secret: %v", err)), nil
+	}
+	// API выдаёт секрет в base64url без padding, эту строку получатель использует как ключ HMAC.
+	secret := []byte(base64.RawURLEncoding.EncodeToString(secretBytes))
+
+	body := bytes.Clone(current.Payload)
+	if len(bytes.TrimSpace(body)) == 0 {
+		body = []byte(emptyWebhookBody)
+	}
+
+	message := webhook.WebhookMessage{
+		EndpointID:     endpoint.ID,
+		URL:            endpoint.URL,
+		Secret:         secret,
+		Body:           body,
+		MessageID:      deliveryMessage.MessageID,
+		Attempt:        deliveryMessage.Attempt,
+		NotificationID: current.ID,
+	}
+
+	providerCtx, cancel := context.WithTimeout(ctx, s.deliveryTimeout)
+	defer cancel()
+
+	result, sendErr := s.webhookSender.Send(providerCtx, message)
+	providerStatus := statusPointer(result.ProviderStatus)
+	if sendErr == nil {
+		return successOutcome(providerStatus), nil
+	}
+
+	errorText := redactSensitive(
+		sendErr.Error(),
+		string(secret),
+		string(secretBytes),
+		hex.EncodeToString(secret),
+		hex.EncodeToString(secretBytes),
+		string(body),
+		string(current.Payload),
+	)
+	if webhook.ClassifyError(sendErr) == webhook.Permanent {
+		return failedOutcome(errorText, providerStatus), nil
+	}
+
+	return transientOutcome(errorText, providerStatus), nil
+}
+
+// publishRetry публикует сообщение повтора после успешного сохранения попытки.
+func (s *Service) publishRetry(
+	ctx context.Context,
+	message broker.Message,
+	attempt AttemptResult,
+	traceparent string,
+) error {
+	retry := broker.Message{
+		Version:        broker.MessageVersion,
+		MessageID:      message.MessageID,
+		NotificationID: message.NotificationID,
+		Channel:        message.Channel,
+		Attempt:        message.Attempt + 1,
+	}
+
+	lastError := ""
+	if attempt.LastError != nil {
+		lastError = *attempt.LastError
+	}
+
+	return s.publisher.PublishMessage(
+		ctx,
+		broker.ExchangeRetry,
+		broker.RetryRoutingKey(message.Channel, s.retryDelay),
+		retry,
+		traceparent,
+		lastError,
+	)
+}
+
+// successOutcome собирает успешный результат попытки.
+func successOutcome(providerStatus *int32) attemptOutcome {
+	return attemptOutcome{
+		Status:         notification.StatusDelivered,
+		Outcome:        notification.OutcomeSuccess,
+		ProviderStatus: providerStatus,
+	}
+}
+
+// transientOutcome собирает результат временной ошибки.
+func transientOutcome(errorText string, providerStatus *int32) attemptOutcome {
+	return attemptOutcome{
+		Status:         notification.StatusRetrying,
+		Outcome:        notification.OutcomeTransientError,
+		ProviderStatus: providerStatus,
+		ErrorText:      errorText,
+		Transient:      true,
+	}
+}
+
+// failedOutcome собирает результат постоянной ошибки.
+func failedOutcome(errorText string, providerStatus *int32) attemptOutcome {
+	return attemptOutcome{
+		Status:         notification.StatusFailed,
+		Outcome:        notification.OutcomePermanentError,
+		ProviderStatus: providerStatus,
+		ErrorText:      errorText,
+	}
+}
+
+// permanentOutcome собирает постоянную ошибку до вызова провайдера.
+func permanentOutcome(errorText string) attemptOutcome {
+	return failedOutcome(errorText, nil)
+}
+
+// statusPointer преобразует статус провайдера в указатель.
+func statusPointer(status int) *int32 {
+	value := int32(status) //nolint:gosec // HTTP и SMTP коды помещаются в int32
+	return &value
+}
+
+// redactSensitive удаляет чувствительные значения из текста ошибки.
+func redactSensitive(text string, values ...string) string {
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		text = strings.ReplaceAll(text, value, redactedValue)
+		if trimmed := strings.TrimSpace(value); trimmed != "" && trimmed != value {
+			text = strings.ReplaceAll(text, trimmed, redactedValue)
+		}
+	}
+
+	return text
+}
+
+// truncateError очищает и ограничивает текст ошибки одним кибибайтом.
+func truncateError(text string) string {
+	text = strings.NewReplacer("\r", " ", "\n", " ").Replace(text)
+	text = strings.TrimSpace(text)
+	if len(text) <= maxErrorBytes {
+		return text
+	}
+
+	text = text[:maxErrorBytes]
+	if !utf8.ValidString(text) {
+		text = strings.ToValidUTF8(text, "")
+	}
+
+	return text
+}
+
+// logMessage пишет событие с метаданными сообщения.
+func (s *Service) logMessage(
+	ctx context.Context,
+	level slog.Level,
+	text string,
+	message broker.Message,
+	extra ...any,
+) {
+	attrs := messageLogAttrs(message)
+	attrs = append(attrs, extra...)
+	s.logger.Log(ctx, level, text, attrs...)
+}
+
+// logAttempt пишет итог сохранённой попытки без тела и секретов.
+func (s *Service) logAttempt(ctx context.Context, message broker.Message, attempt AttemptResult) {
+	attrs := messageLogAttrs(message)
+	attrs = append(
+		attrs,
+		slog.String("outcome", string(attempt.Outcome)),
+		slog.String("status", string(attempt.Status)),
+		slog.Int64("duration_ms", attempt.Duration.Milliseconds()),
+	)
+	if attempt.ProviderStatus != nil {
+		attrs = append(attrs, slog.Int("provider_status", int(*attempt.ProviderStatus)))
+	}
+	if attempt.Error != nil {
+		attrs = append(attrs, slog.String("error", *attempt.Error))
+	}
+
+	level := slog.LevelInfo
+	if attempt.Outcome != notification.OutcomeSuccess {
+		level = slog.LevelWarn
+	}
+	s.logger.Log(ctx, level, "worker delivery attempt", attrs...)
+}
+
+// messageLogAttrs собирает безопасные поля сообщения.
+func messageLogAttrs(message broker.Message) []any {
+	return []any{
+		slog.String("notification_id", message.NotificationID.String()),
+		slog.String("message_id", message.MessageID.String()),
+		slog.String("channel", string(message.Channel)),
+		slog.Int("attempt", message.Attempt),
+	}
+}
+
+// deliveryLogAttrs собирает метаданные доставки без тела и произвольных headers.
+func deliveryLogAttrs(delivery amqp091.Delivery) []any {
+	messageID := headerString(delivery.Headers, broker.HeaderMessageID)
+	if messageID == "" {
+		messageID = delivery.MessageId
+	}
+
+	attempt := 0
+	switch value := delivery.Headers[broker.HeaderAttempt].(type) {
+	case int32:
+		attempt = int(value)
+	case int:
+		attempt = value
+	}
+
+	return []any{
+		slog.String("notification_id", headerString(delivery.Headers, broker.HeaderNotificationID)),
+		slog.String("message_id", messageID),
+		slog.String("channel", headerString(delivery.Headers, broker.HeaderChannel)),
+		slog.Int("attempt", attempt),
+	}
+}
+
+// headerString возвращает строковое значение AMQP-заголовка.
+func headerString(headers amqp091.Table, key string) string {
+	switch value := headers[key].(type) {
+	case string:
+		return value
+	case []byte:
+		return string(value)
+	default:
+		return ""
+	}
+}

@@ -184,6 +184,102 @@ func TestConsumerInvokeHandlerRecoversPanic(t *testing.T) {
 	}
 }
 
+func TestConsumerInvokeErrorHandlerRecoversPanic(t *testing.T) {
+	var output bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&output, nil))
+	consumer := &Consumer{
+		logger: logger,
+		errorHandler: func(context.Context, amqp091.Delivery) (Outcome, error) {
+			panic("sensitive panic value")
+		},
+	}
+	delivery := amqp091.Delivery{
+		MessageId: "fallback-message-id",
+		Headers: amqp091.Table{
+			HeaderMessageID:      "panic-message-id",
+			HeaderNotificationID: "panic-notification-id",
+			HeaderChannel:        "webhook",
+			HeaderAttempt:        int32(4),
+		},
+	}
+
+	outcome, err := consumer.invokeErrorHandler(context.Background(), delivery)
+	if outcome != NackDrop {
+		t.Errorf("invokeErrorHandler() outcome = %v, want %v", outcome, NackDrop)
+	}
+	if err != nil {
+		t.Errorf("invokeErrorHandler() error = %v, want nil", err)
+	}
+
+	logged := output.String()
+	for _, want := range []string{
+		`"message_id":"panic-message-id"`,
+		`"notification_id":"panic-notification-id"`,
+		`"channel":"webhook"`,
+		`"attempt":4`,
+		`"panic_type":"string"`,
+	} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("log does not contain %q: %s", want, logged)
+		}
+	}
+	if strings.Contains(logged, "sensitive panic value") {
+		t.Errorf("log contains panic value: %s", logged)
+	}
+}
+
+func TestConsumerInvokeErrorHandler(t *testing.T) {
+	handlerErr := errors.New("handler failed")
+
+	tests := []struct {
+		name        string
+		outcome     Outcome
+		handlerErr  error
+		wantOutcome Outcome
+		wantErr     error
+	}{
+		{
+			name:        "ack",
+			outcome:     Ack,
+			wantOutcome: Ack,
+		},
+		{
+			name:        "nack drop",
+			outcome:     NackDrop,
+			wantOutcome: NackDrop,
+		},
+		{
+			name:        "error passthrough",
+			outcome:     Ack,
+			handlerErr:  handlerErr,
+			wantOutcome: Ack,
+			wantErr:     handlerErr,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			consumer := &Consumer{
+				errorHandler: func(context.Context, amqp091.Delivery) (Outcome, error) {
+					return test.outcome, test.handlerErr
+				},
+			}
+
+			outcome, err := consumer.invokeErrorHandler(context.Background(), amqp091.Delivery{})
+			if outcome != test.wantOutcome {
+				t.Errorf("invokeErrorHandler() outcome = %v, want %v", outcome, test.wantOutcome)
+			}
+			if test.wantErr == nil {
+				if err != nil {
+					t.Errorf("invokeErrorHandler() error = %v, want nil", err)
+				}
+			} else if !errors.Is(err, test.wantErr) {
+				t.Errorf("invokeErrorHandler() error = %v, want %v", err, test.wantErr)
+			}
+		})
+	}
+}
+
 func TestNewConsumerRejectsInvalidArguments(t *testing.T) {
 	handler := func(context.Context, amqp091.Delivery) Outcome {
 		return Ack
@@ -270,6 +366,92 @@ func TestNewConsumerRejectsInvalidArguments(t *testing.T) {
 	}
 }
 
+func TestNewConsumerWithErrorRejectsInvalidArguments(t *testing.T) {
+	handler := func(context.Context, amqp091.Delivery) (Outcome, error) {
+		return Ack, nil
+	}
+
+	tests := []struct {
+		name     string
+		conn     *Connection
+		queue    string
+		prefetch int
+		handler  ErrorHandler
+		want     error
+	}{
+		{
+			name:     "nil connection",
+			queue:    "notify.delivery.email",
+			prefetch: 1,
+			handler:  handler,
+			want:     ErrInvalidArgument,
+		},
+		{
+			name:     "empty queue",
+			conn:     &Connection{},
+			prefetch: 1,
+			handler:  handler,
+			want:     ErrInvalidArgument,
+		},
+		{
+			name:    "zero prefetch",
+			conn:    &Connection{},
+			queue:   "notify.delivery.email",
+			handler: handler,
+			want:    ErrInvalidArgument,
+		},
+		{
+			name:     "negative prefetch",
+			conn:     &Connection{},
+			queue:    "notify.delivery.email",
+			prefetch: -1,
+			handler:  handler,
+			want:     ErrInvalidArgument,
+		},
+		{
+			name:     "too large prefetch",
+			conn:     &Connection{},
+			queue:    "notify.delivery.email",
+			prefetch: 65536,
+			handler:  handler,
+			want:     ErrInvalidArgument,
+		},
+		{
+			name:     "nil handler",
+			conn:     &Connection{},
+			queue:    "notify.delivery.email",
+			prefetch: 1,
+			want:     ErrInvalidArgument,
+		},
+		{
+			name:     "closed connection",
+			conn:     &Connection{},
+			queue:    "notify.delivery.email",
+			prefetch: 1,
+			handler:  handler,
+			want:     ErrBrokerUnavailable,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			consumer, err := NewConsumerWithError(
+				test.conn,
+				test.queue,
+				test.prefetch,
+				test.handler,
+				nil,
+			)
+			if consumer != nil {
+				t.Errorf("NewConsumerWithError() consumer = %#v, want nil", consumer)
+			}
+			if !errors.Is(err, test.want) {
+				t.Errorf("NewConsumerWithError() error = %v, want %v", err, test.want)
+			}
+		})
+	}
+}
+
 func TestErrConsumerClosed(t *testing.T) {
 	if got := ErrConsumerClosed.Error(); got != "consumer closed" {
 		t.Errorf("ErrConsumerClosed.Error() = %q, want %q", got, "consumer closed")
@@ -298,5 +480,90 @@ func TestConsumerCloseBeforeRun(t *testing.T) {
 	}
 	if err := consumer.Run(context.Background()); !errors.Is(err, ErrConsumerClosed) {
 		t.Errorf("Run() error = %v, want %v", err, ErrConsumerClosed)
+	}
+}
+
+func TestConsumerProcessPropagatesHandlerError(t *testing.T) {
+	var output bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&output, nil))
+	handlerErr := errors.New("handler failed")
+	calls := 0
+
+	consumer := &Consumer{
+		logger: logger,
+		errorHandler: func(context.Context, amqp091.Delivery) (Outcome, error) {
+			calls++
+			return Ack, handlerErr
+		},
+	}
+
+	const (
+		body        = "secret body that must not be logged"
+		secretValue = "secret header value"
+	)
+	delivery := amqp091.Delivery{
+		MessageId: "fallback-message-id",
+		Body:      []byte(body),
+		Headers: amqp091.Table{
+			HeaderMessageID:      "error-message-id",
+			HeaderNotificationID: "error-notification-id",
+			HeaderChannel:        "email",
+			HeaderAttempt:        int32(5),
+			"x-secret":           secretValue,
+		},
+	}
+
+	// Канал отсутствует намеренно: при ошибке обработчика process не должен
+	// обращаться к Ack или Nack, иначе вернулся бы ErrBrokerUnavailable.
+	err := consumer.process(context.Background(), delivery)
+	if !errors.Is(err, handlerErr) {
+		t.Errorf("process() error = %v, want %v", err, handlerErr)
+	}
+	if calls != 1 {
+		t.Errorf("handler calls = %d, want 1", calls)
+	}
+
+	logged := output.String()
+	for _, want := range []string{
+		`"message_id":"error-message-id"`,
+		`"notification_id":"error-notification-id"`,
+		`"channel":"email"`,
+		`"attempt":5`,
+		`"error":"handler failed"`,
+	} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("log does not contain %q: %s", want, logged)
+		}
+	}
+	for _, value := range []string{body, secretValue} {
+		if strings.Contains(logged, value) {
+			t.Errorf("log contains sensitive value %q: %s", value, logged)
+		}
+	}
+}
+
+func TestConsumerRunPropagatesHandlerError(t *testing.T) {
+	handlerErr := errors.New("handler failed")
+	calls := 0
+	deliveries := make(chan amqp091.Delivery, 1)
+	deliveries <- amqp091.Delivery{MessageId: "run-message-id"}
+
+	consumer := &Consumer{
+		logger: slog.New(slog.DiscardHandler),
+		errorHandler: func(context.Context, amqp091.Delivery) (Outcome, error) {
+			calls++
+			return Ack, handlerErr
+		},
+		deliveries: deliveries,
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
+	}
+
+	err := consumer.Run(context.Background())
+	if !errors.Is(err, handlerErr) {
+		t.Errorf("Run() error = %v, want %v", err, handlerErr)
+	}
+	if calls != 1 {
+		t.Errorf("handler calls = %d, want 1", calls)
 	}
 }
