@@ -17,13 +17,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/testcontainers/testcontainers-go"
 
 	"github.com/vovkqw/notifyhub/internal/broker"
 	"github.com/vovkqw/notifyhub/internal/notification"
+	"github.com/vovkqw/notifyhub/internal/observability"
 )
 
 func TestBrokerIntegration(t *testing.T) {
@@ -42,6 +42,8 @@ func TestBrokerIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get management url: %v", err)
 	}
+
+	metrics := observability.NewMetrics()
 
 	conn, err := broker.Dial(amqpURL)
 	if err != nil {
@@ -102,7 +104,7 @@ func TestBrokerIntegration(t *testing.T) {
 	})
 
 	t.Run("publisher confirm and persistence", func(t *testing.T) {
-		publisher, err := broker.NewPublisher(conn)
+		publisher, err := broker.NewPublisherWithMetrics(conn, metrics)
 		if err != nil {
 			t.Fatalf("NewPublisher() error = %v", err)
 		}
@@ -178,7 +180,7 @@ func TestBrokerIntegration(t *testing.T) {
 	})
 
 	t.Run("publisher unroutable", func(t *testing.T) {
-		publisher, err := broker.NewPublisher(conn)
+		publisher, err := broker.NewPublisherWithMetrics(conn, metrics)
 		if err != nil {
 			t.Fatalf("NewPublisher() error = %v", err)
 		}
@@ -233,7 +235,7 @@ func TestBrokerIntegration(t *testing.T) {
 			t.Fatalf("bind nack queue: %v", err)
 		}
 
-		publisher, err := broker.NewPublisher(conn)
+		publisher, err := broker.NewPublisherWithMetrics(conn, metrics)
 		if err != nil {
 			t.Fatalf("NewPublisher() error = %v", err)
 		}
@@ -306,6 +308,7 @@ func TestBrokerIntegration(t *testing.T) {
 			5,
 			handler,
 			logger,
+			broker.WithConsumerMetrics(metrics),
 		)
 		if err != nil {
 			t.Fatalf("NewConsumer() error = %v", err)
@@ -382,6 +385,7 @@ func TestBrokerIntegration(t *testing.T) {
 			1,
 			handler,
 			nil,
+			broker.WithConsumerMetrics(metrics),
 		)
 		if err != nil {
 			t.Fatalf("NewConsumer() error = %v", err)
@@ -420,7 +424,7 @@ func TestBrokerIntegration(t *testing.T) {
 		handler := func(context.Context, amqp.Delivery) broker.Outcome {
 			return broker.Ack
 		}
-		consumer, err := broker.NewConsumer(conn, queue, 1, handler, nil)
+		consumer, err := broker.NewConsumer(conn, queue, 1, handler, nil, broker.WithConsumerMetrics(metrics))
 		if err != nil {
 			t.Fatalf("NewConsumer() error = %v", err)
 		}
@@ -463,7 +467,7 @@ func TestBrokerIntegration(t *testing.T) {
 		handler := func(context.Context, amqp.Delivery) broker.Outcome {
 			return broker.Ack
 		}
-		consumer, err := broker.NewConsumer(other, queue, 1, handler, nil)
+		consumer, err := broker.NewConsumer(other, queue, 1, handler, nil, broker.WithConsumerMetrics(metrics))
 		if err != nil {
 			t.Fatalf("NewConsumer() error = %v", err)
 		}
@@ -515,7 +519,7 @@ func TestBrokerIntegration(t *testing.T) {
 			<-release
 			return broker.Ack
 		}
-		consumer, err := broker.NewConsumer(conn, queue, 1, handler, nil)
+		consumer, err := broker.NewConsumer(conn, queue, 1, handler, nil, broker.WithConsumerMetrics(metrics))
 		if err != nil {
 			t.Fatalf("NewConsumer() error = %v", err)
 		}
@@ -564,23 +568,23 @@ func TestBrokerIntegration(t *testing.T) {
 	})
 
 	t.Run("broker metrics", func(t *testing.T) {
-		families, err := prometheus.DefaultGatherer.Gather()
+		families, err := metrics.Registry().Gather()
 		if err != nil {
 			t.Fatalf("gather metrics: %v", err)
 		}
 
 		for _, result := range []string{"success", "unroutable", "nack"} {
-			if got := metricCounterValue(t, families, "broker_publish_total", "result", result); got <= 0 {
-				t.Errorf("broker_publish_total{result=%q} = %v, want > 0", result, got)
+			if got := metricCounterValue(t, families, "notifyhub_broker_publish_total", "result", result); got <= 0 {
+				t.Errorf("notifyhub_broker_publish_total{result=%q} = %v, want > 0", result, got)
 			}
 		}
 		for _, result := range []string{"ack", "nack"} {
-			if got := metricCounterValue(t, families, "broker_consume_total", "result", result); got <= 0 {
-				t.Errorf("broker_consume_total{result=%q} = %v, want > 0", result, got)
+			if got := metricCounterValue(t, families, "notifyhub_broker_consume_total", "result", result); got <= 0 {
+				t.Errorf("notifyhub_broker_consume_total{result=%q} = %v, want > 0", result, got)
 			}
 		}
-		if findMetricFamily(families, "broker_reconnects_total") == nil {
-			t.Error("broker_reconnects_total metric is missing")
+		if findMetricFamily(families, "notifyhub_broker_reconnects_total") == nil {
+			t.Error("notifyhub_broker_reconnects_total metric is missing")
 		}
 	})
 }

@@ -28,6 +28,7 @@ const (
 	defaultRelayBatchSize    = 50
 	defaultRelayPollInterval = time.Second
 	defaultPublishTimeout    = 15 * time.Second
+	defaultStatsInterval     = 5 * time.Second
 
 	defaultMarkTimeout    = 5 * time.Second
 	defaultBackoffBase    = time.Second
@@ -55,6 +56,7 @@ type RelayConfig struct {
 	PollInterval   time.Duration
 	PublishTimeout time.Duration
 	Logger         *slog.Logger
+	Metrics        *observability.Metrics
 }
 
 // BatchResult - итог обработки одной пачки событий.
@@ -73,12 +75,15 @@ type Relay struct {
 	pollInterval   time.Duration
 	publishTimeout time.Duration
 	logger         *slog.Logger
+	metrics        *observability.Metrics
 
-	now         func() time.Time
-	markTimeout time.Duration
-	backoffBase time.Duration
-	backoffMax  time.Duration
-	jitter      func() time.Duration
+	now           func() time.Time
+	statsInterval time.Duration
+	lastStats     time.Time
+	markTimeout   time.Duration
+	backoffBase   time.Duration
+	backoffMax    time.Duration
+	jitter        func() time.Duration
 }
 
 // NewRelay собирает relay и применяет значения по умолчанию.
@@ -130,7 +135,9 @@ func NewRelay(repo Repository, publisher Publisher, cfg RelayConfig) (*Relay, er
 		pollInterval:   pollInterval,
 		publishTimeout: publishTimeout,
 		logger:         logger,
+		metrics:        cfg.Metrics,
 		now:            time.Now,
+		statsInterval:  defaultStatsInterval,
 		markTimeout:    defaultMarkTimeout,
 		backoffBase:    defaultBackoffBase,
 		backoffMax:     defaultBackoffMax,
@@ -310,7 +317,7 @@ func (r *Relay) processEvent(ctx context.Context, event notification.OutboxEvent
 		r.logger.Error("mark outbox event published", withResult(attrs, "mark_error")...)
 	}
 
-	observeOutboxPublished("success")
+	r.metrics.IncOutboxPublished("success")
 	r.logger.Info("outbox event published", withResult(attrs, "success")...)
 
 	return true
@@ -329,7 +336,7 @@ func (r *Relay) failEvent(ctx context.Context, event notification.OutboxEvent, p
 		r.logger.Error("mark outbox event failed", withResult(attrs, "mark_error")...)
 	}
 
-	observeOutboxPublished("error")
+	r.metrics.IncOutboxPublished("error")
 	r.logger.Warn("outbox event publish failed", withResult(attrs, "error")...)
 }
 
@@ -354,14 +361,22 @@ func (r *Relay) retryDelay(attempts int) time.Duration {
 	return delay + r.jitter()
 }
 
-// updateStats обновляет gauge-метрики из репозитория.
+// updateStats обновляет gauge-метрики из репозитория не чаще раза в statsInterval:
+// запрос возраста самого старого события заметно дороже обычного опроса,
+// поэтому при частом polling статистика обновляется по троттлингу.
 func (r *Relay) updateStats(ctx context.Context) error {
+	now := r.now()
+	if !r.lastStats.IsZero() && now.Sub(r.lastStats) < r.statsInterval {
+		return nil
+	}
+
 	stats, err := r.repo.Stats(ctx)
 	if err != nil {
 		return fmt.Errorf("get outbox stats: %w", err)
 	}
 
-	setOutboxStats(stats)
+	r.metrics.SetOutboxStats(stats.Pending, stats.OldestAge)
+	r.lastStats = now
 
 	return nil
 }

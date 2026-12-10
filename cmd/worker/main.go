@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
+	amqp091 "github.com/rabbitmq/amqp091-go"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/vovkqw/notifyhub/internal/broker"
@@ -99,6 +99,8 @@ func run() error {
 
 	repository := postgres.NewWorkerRepository(pool, store.NewStore(pool))
 
+	metrics := observability.NewMetrics()
+
 	emailSender, err := email.NewSender(email.Config{
 		Addr:    cfg.SMTPAddr,
 		From:    cfg.SMTPFrom,
@@ -123,6 +125,7 @@ func run() error {
 		URL:                cfg.RabbitMQURL,
 		RetryDelays:        cfg.RetryDelays,
 		Logger:             logger,
+		Metrics:            metrics,
 		HandlerStopTimeout: cfg.ShutdownTimeout,
 	})
 	if err != nil {
@@ -131,14 +134,14 @@ func run() error {
 
 	metricsSrv := &http.Server{
 		Addr:              cfg.MetricsAddr,
-		Handler:           healthcheck.WithMetrics(promhttp.Handler()),
+		Handler:           healthcheck.WithMetrics(metrics.Handler()),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
-	handler := newConnectionHandler(repository, emailSender, webhookSender, cfg, logger)
+	handler := newConnectionHandler(repository, emailSender, webhookSender, metrics, cfg, logger)
 
 	g, gctx := errgroup.WithContext(ctx)
 
@@ -193,11 +196,12 @@ func newConnectionHandler(
 	repository worker.Repository,
 	emailSender worker.EmailSender,
 	webhookSender worker.WebhookSender,
+	metrics *observability.Metrics,
 	cfg config.Config,
 	logger *slog.Logger,
 ) broker.ConnectionHandler {
 	return func(ctx context.Context, conn *broker.Connection) error {
-		publisher, err := broker.NewPublisher(conn)
+		publisher, err := broker.NewPublisherWithMetrics(conn, metrics)
 		if err != nil {
 			return fmt.Errorf("create broker publisher: %w", err)
 		}
@@ -217,13 +221,29 @@ func newConnectionHandler(
 				RetryDelays:      cfg.RetryDelays,
 				WebhookSecretKey: cfg.WebhookSecretKey,
 				Logger:           logger,
+				Metrics:          metrics,
 			},
 		)
 		if err != nil {
 			return fmt.Errorf("create worker service: %w", err)
 		}
 
-		return runConsumers(ctx, conn, service, cfg, logger)
+		return runConsumers(ctx, conn, service, metrics, cfg, logger)
+	}
+}
+
+// instrumentedHandler учитывает активные доставки по каналу из заголовка.
+func instrumentedHandler(metrics *observability.Metrics, next broker.ErrorHandler) broker.ErrorHandler {
+	return func(ctx context.Context, delivery amqp091.Delivery) (broker.Outcome, error) {
+		channel, _ := delivery.Headers[broker.HeaderChannel].(string)
+		if channel == "" {
+			channel = "unknown"
+		}
+
+		metrics.IncWorkerInFlight(channel)
+		defer metrics.DecWorkerInFlight(channel)
+
+		return next(ctx, delivery)
 	}
 }
 
@@ -232,6 +252,7 @@ func runConsumers(
 	ctx context.Context,
 	conn *broker.Connection,
 	service *worker.Service,
+	metrics *observability.Metrics,
 	cfg config.Config,
 	logger *slog.Logger,
 ) error {
@@ -242,6 +263,8 @@ func runConsumers(
 
 	consumerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	handler := instrumentedHandler(metrics, service.Handle)
 
 	// На каждый канал запускаем N независимых потребителей.
 	// У каждого свой канал RabbitMQ и prefetch=1, поэтому суммарно
@@ -254,8 +277,9 @@ func runConsumers(
 				conn,
 				queue,
 				1,
-				service.Handle,
+				handler,
 				logger,
+				broker.WithConsumerMetrics(metrics),
 			)
 			if consumerErr != nil {
 				closeConsumers(tasks, logger)

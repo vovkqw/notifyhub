@@ -9,9 +9,9 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/vovkqw/notifyhub/internal/notification"
+	"github.com/vovkqw/notifyhub/internal/observability"
 )
 
 // ErrNotReplayable возвращается, если уведомление нельзя вернуть в доставку.
@@ -46,11 +46,22 @@ type Service struct {
 	repo         Repository
 	logger       *slog.Logger
 	newMessageID func() uuid.UUID
-	metrics      *prometheus.CounterVec
+	metrics      *observability.Metrics
+}
+
+// Option настраивает Service при создании.
+type Option func(*Service)
+
+// WithMetrics задаёт общие метрики приложения.
+// nil отключает учёт метрик.
+func WithMetrics(metrics *observability.Metrics) Option {
+	return func(s *Service) {
+		s.metrics = metrics
+	}
 }
 
 // NewService собирает Service поверх repo.
-func NewService(repo Repository, logger *slog.Logger) (*Service, error) {
+func NewService(repo Repository, logger *slog.Logger, opts ...Option) (*Service, error) {
 	if repo == nil {
 		return nil, errors.New("replay: repository is required")
 	}
@@ -58,12 +69,18 @@ func NewService(repo Repository, logger *slog.Logger) (*Service, error) {
 		logger = slog.New(slog.DiscardHandler)
 	}
 
-	return &Service{
+	service := &Service{
 		repo:         repo,
 		logger:       logger,
 		newMessageID: uuid.New,
-		metrics:      replayTotal,
-	}, nil
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(service)
+		}
+	}
+
+	return service, nil
 }
 
 // Replay возвращает уведомление в доставку через репозиторий.
@@ -171,7 +188,7 @@ func (s *Service) validate(request Request) (Request, error) {
 	return request, nil
 }
 
-// observe увеличивает счётчик replay для результата.
+// observe увеличивает общий счётчик replay для результата.
 func (s *Service) observe(result string) {
-	s.metrics.WithLabelValues(result).Inc()
+	s.metrics.IncReplay(result)
 }

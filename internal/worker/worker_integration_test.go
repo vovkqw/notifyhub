@@ -18,11 +18,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/prometheus/client_golang/prometheus"
 	amqp091 "github.com/rabbitmq/amqp091-go"
 
 	"github.com/vovkqw/notifyhub/internal/broker"
 	"github.com/vovkqw/notifyhub/internal/notification"
+	"github.com/vovkqw/notifyhub/internal/observability"
 	"github.com/vovkqw/notifyhub/internal/provider/email"
 	"github.com/vovkqw/notifyhub/internal/provider/webhook"
 	"github.com/vovkqw/notifyhub/internal/secretbox"
@@ -45,10 +45,11 @@ var integrationRetryDelays = []time.Duration{
 }
 
 type workerFixture struct {
-	dsn   string
-	pool  *pgxpool.Pool
-	store *store.Store
-	repo  *postgres.WorkerRepository
+	dsn     string
+	pool    *pgxpool.Pool
+	store   *store.Store
+	repo    *postgres.WorkerRepository
+	metrics *observability.Metrics
 }
 
 func setupWorkerIntegration(t *testing.T) *workerFixture {
@@ -581,10 +582,15 @@ func newWorkerService(
 ) *worker.Service {
 	t.Helper()
 
+	if fixture.metrics == nil {
+		fixture.metrics = observability.NewMetrics()
+	}
+
 	service, err := worker.NewService(fixture.repo, emailSender, webhookSender, publisher, worker.Config{
 		DeliveryTimeout:  5 * time.Second,
 		RetryDelays:      integrationRetryDelays,
 		WebhookSecretKey: bytes.Repeat([]byte{0x42}, secretbox.KeySize),
+		Metrics:          fixture.metrics,
 	})
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
@@ -688,35 +694,15 @@ func waitForHandled(t *testing.T, handled *atomic.Int32, want int32, timeout tim
 	}
 }
 
-func duplicateCounterValue(t *testing.T) float64 {
-	t.Helper()
-
-	families, err := prometheus.DefaultGatherer.Gather()
-	if err != nil {
-		t.Fatalf("gather metrics: %v", err)
-	}
-
-	for _, family := range families {
-		if family.GetName() != "worker_duplicate_total" {
-			continue
-		}
-
-		var value float64
-		for _, metric := range family.GetMetric() {
-			value += metric.GetCounter().GetValue()
-		}
-
-		return value
-	}
-
-	return 0
-}
-
 // metricCounterValue возвращает сумму счётчика по значению метки.
-func metricCounterValue(t *testing.T, name, labelName, labelValue string) float64 {
+func metricCounterValue(
+	t *testing.T,
+	metrics *observability.Metrics,
+	name, labelName, labelValue string,
+) float64 {
 	t.Helper()
 
-	families, err := prometheus.DefaultGatherer.Gather()
+	families, err := metrics.Registry().Gather()
 	if err != nil {
 		t.Fatalf("gather metrics: %v", err)
 	}
@@ -745,6 +731,7 @@ func metricCounterValue(t *testing.T, name, labelName, labelValue string) float6
 // waitMetricCounterDelta ждёт ожидаемого приращения счётчика по метке.
 func waitMetricCounterDelta(
 	t *testing.T,
+	metrics *observability.Metrics,
 	name, labelName, labelValue string,
 	baseline, want float64,
 	timeout time.Duration,
@@ -753,7 +740,7 @@ func waitMetricCounterDelta(
 
 	deadline := time.Now().Add(timeout)
 	for {
-		delta := metricCounterValue(t, name, labelName, labelValue) - baseline
+		delta := metricCounterValue(t, metrics, name, labelName, labelValue) - baseline
 		if delta == want {
 			return
 		}
@@ -909,8 +896,20 @@ func TestWorkerIntegrationRabbitMQTransientRetryToDead(t *testing.T) {
 	webhookSender := newRecordingWebhookSender()
 	service := newWorkerService(t, fixture, emailSender, webhookSender, rabbit.publisher)
 
-	beforeRetry := metricCounterValue(t, "retry_scheduled_total", "channel", string(notification.ChannelEmail))
-	beforeDLQ := metricCounterValue(t, "dlq_total", "channel", string(notification.ChannelEmail))
+	beforeRetry := metricCounterValue(
+		t,
+		fixture.metrics,
+		"notifyhub_retry_scheduled_total",
+		"channel",
+		string(notification.ChannelEmail),
+	)
+	beforeDLQ := metricCounterValue(
+		t,
+		fixture.metrics,
+		"notifyhub_dlq_total",
+		"channel",
+		string(notification.ChannelEmail),
+	)
 
 	message := broker.Message{
 		Version:        broker.MessageVersion,
@@ -1032,10 +1031,26 @@ func TestWorkerIntegrationRabbitMQTransientRetryToDead(t *testing.T) {
 		}
 	}
 
-	waitMetricCounterDelta(t, "retry_scheduled_total", "channel", string(notification.ChannelEmail),
-		beforeRetry, 4, integrationWaitTimeout)
-	waitMetricCounterDelta(t, "dlq_total", "channel", string(notification.ChannelEmail),
-		beforeDLQ, 1, integrationWaitTimeout)
+	waitMetricCounterDelta(
+		t,
+		fixture.metrics,
+		"notifyhub_retry_scheduled_total",
+		"channel",
+		string(notification.ChannelEmail),
+		beforeRetry,
+		4,
+		integrationWaitTimeout,
+	)
+	waitMetricCounterDelta(
+		t,
+		fixture.metrics,
+		"notifyhub_dlq_total",
+		"channel",
+		string(notification.ChannelEmail),
+		beforeDLQ,
+		1,
+		integrationWaitTimeout,
+	)
 	assertConsumerStopped(t, run)
 }
 
@@ -1248,7 +1263,13 @@ func TestWorkerIntegrationAdvisoryLockDuplicate(t *testing.T) {
 		t.Fatalf("acquire notification advisory lock: %v", err)
 	}
 
-	before := duplicateCounterValue(t)
+	before := metricCounterValue(
+		t,
+		fixture.metrics,
+		"notifyhub_worker_duplicate_total",
+		"channel",
+		string(notification.ChannelEmail),
+	)
 
 	message := broker.Message{
 		Version:        broker.MessageVersion,
@@ -1286,9 +1307,15 @@ func TestWorkerIntegrationAdvisoryLockDuplicate(t *testing.T) {
 		t.Errorf("notification_attempts rows while lock is held = %d, want 0", state.AttemptRows)
 	}
 
-	after := duplicateCounterValue(t)
+	after := metricCounterValue(
+		t,
+		fixture.metrics,
+		"notifyhub_worker_duplicate_total",
+		"channel",
+		string(notification.ChannelEmail),
+	)
 	if delta := after - before; delta != 1 {
-		t.Errorf("worker_duplicate_total delta = %v, want 1", delta)
+		t.Errorf("notifyhub_worker_duplicate_total delta = %v, want 1", delta)
 	}
 
 	var unlocked bool

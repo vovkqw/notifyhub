@@ -15,12 +15,15 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/vovkqw/notifyhub/internal/observability"
 	"github.com/vovkqw/notifyhub/internal/store"
 )
 
@@ -188,6 +191,84 @@ func TestCreateIntegrationConflict(t *testing.T) {
 	assertCount(t, pool, 1, `SELECT count(*) FROM notifications WHERE id = $1::uuid`, first.ID.String())
 	assertCount(t, pool, 1, `SELECT count(*) FROM idempotency_keys WHERE key = $1`, key)
 	assertCount(t, pool, 1, `SELECT count(*) FROM outbox WHERE aggregate_id = $1::uuid`, first.ID.String())
+}
+
+func TestCreateIntegrationMetrics(t *testing.T) {
+	pool, st, _ := setupIntegration(t)
+	ctx := context.Background()
+	metrics := observability.NewMetrics()
+	service := NewService(st, WithMetrics(metrics))
+
+	key := integrationKey()
+	email := integrationEmail()
+	input := CreateInput{
+		IdempotencyKey: key,
+		Email:          &email,
+		TemplateSlug:   "welcome",
+		Data:           map[string]any{"name": "Ada"},
+	}
+
+	created, err := service.Create(ctx, input)
+	if err != nil {
+		t.Fatalf("first Create() error = %v", err)
+	}
+	t.Cleanup(func() { cleanupCreate(t, pool, key, created.ID) })
+
+	assertIntegrationCounter(t, metrics.Registry(), "notifyhub_idempotency_requests_total",
+		map[string]string{"result": "miss"}, 1)
+	assertIntegrationCounter(t, metrics.Registry(), "notifyhub_notifications_created_total",
+		map[string]string{"channel": string(ChannelEmail), "status": string(StatusPending)}, 1)
+
+	if _, err := service.Create(ctx, input); err != nil {
+		t.Fatalf("second Create() error = %v", err)
+	}
+	assertIntegrationCounter(t, metrics.Registry(), "notifyhub_idempotency_requests_total",
+		map[string]string{"result": "hit"}, 1)
+	assertIntegrationCounter(t, metrics.Registry(), "notifyhub_notifications_created_total",
+		map[string]string{"channel": string(ChannelEmail), "status": string(StatusPending)}, 1)
+
+	conflict := input
+	conflict.Data = map[string]any{"name": "Grace"}
+	if _, err := service.Create(ctx, conflict); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("conflict Create() error = %v, want ErrIdempotencyConflict", err)
+	}
+	assertIntegrationCounter(t, metrics.Registry(), "notifyhub_idempotency_requests_total",
+		map[string]string{"result": "conflict"}, 1)
+	assertIntegrationCounter(t, metrics.Registry(), "notifyhub_notifications_created_total",
+		map[string]string{"channel": string(ChannelEmail), "status": string(StatusPending)}, 1)
+
+	endpointID := createTestEndpoint(t, pool, st.Queries(), true)
+	webhookKey := integrationKey()
+	webhookNotification, err := service.Create(ctx, CreateInput{
+		IdempotencyKey:    webhookKey,
+		WebhookEndpointID: &endpointID,
+	})
+	if err != nil {
+		t.Fatalf("webhook Create() error = %v", err)
+	}
+	t.Cleanup(func() { cleanupCreate(t, pool, webhookKey, webhookNotification.ID) })
+
+	assertIntegrationCounter(t, metrics.Registry(), "notifyhub_notifications_created_total",
+		map[string]string{"channel": string(ChannelWebhook), "status": string(StatusPending)}, 1)
+	assertIntegrationCounter(t, metrics.Registry(), "notifyhub_idempotency_requests_total",
+		map[string]string{"result": "miss"}, 2)
+
+	scheduledKey := integrationKey()
+	scheduledEmail := integrationEmail()
+	scheduledAt := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
+	scheduledNotification, err := service.Create(ctx, CreateInput{
+		IdempotencyKey: scheduledKey,
+		Email:          &scheduledEmail,
+		TemplateSlug:   "welcome",
+		ScheduledAt:    &scheduledAt,
+	})
+	if err != nil {
+		t.Fatalf("scheduled Create() error = %v", err)
+	}
+	t.Cleanup(func() { cleanupCreate(t, pool, scheduledKey, scheduledNotification.ID) })
+
+	assertIntegrationCounter(t, metrics.Registry(), "notifyhub_notifications_created_total",
+		map[string]string{"channel": string(ChannelEmail), "status": string(StatusScheduled)}, 1)
 }
 
 func TestCreateIntegrationScheduled(t *testing.T) {
@@ -630,6 +711,49 @@ func assertCount(t *testing.T, pool *pgxpool.Pool, want int, query string, args 
 	if got != want {
 		t.Errorf("count = %d, want %d", got, want)
 	}
+}
+
+func assertIntegrationCounter(
+	t *testing.T,
+	registry *prometheus.Registry,
+	name string,
+	labels map[string]string,
+	want float64,
+) {
+	t.Helper()
+
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			if !integrationLabelsEqual(metric.GetLabel(), labels) {
+				continue
+			}
+			if got := metric.GetCounter().GetValue(); got != want {
+				t.Errorf("metric %q%v = %v, want %v", name, labels, got, want)
+			}
+			return
+		}
+	}
+	t.Fatalf("metric %q with labels %v not found", name, labels)
+}
+
+func integrationLabelsEqual(pairs []*dto.LabelPair, want map[string]string) bool {
+	if len(pairs) != len(want) {
+		return false
+	}
+	for _, pair := range pairs {
+		value, ok := want[pair.GetName()]
+		if !ok || value != pair.GetValue() {
+			return false
+		}
+	}
+	return true
 }
 
 func integrationKey() string {

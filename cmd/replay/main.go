@@ -78,7 +78,12 @@ func run() error {
 	}
 	defer pool.Close()
 
-	service, err := replay.NewService(postgres.NewReplayRepository(store.NewStore(pool)), logger)
+	metrics := observability.NewMetrics()
+	service, err := replay.NewService(
+		postgres.NewReplayRepository(store.NewStore(pool)),
+		logger,
+		replay.WithMetrics(metrics),
+	)
 	if err != nil {
 		return fmt.Errorf("create replay service: %w", err)
 	}

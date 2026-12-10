@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/rabbitmq/amqp091-go"
+
+	"github.com/vovkqw/notifyhub/internal/observability"
 )
 
 const (
@@ -29,6 +31,7 @@ type ManagerConfig struct {
 	URL         string
 	RetryDelays []time.Duration
 	Logger      *slog.Logger
+	Metrics     *observability.Metrics
 
 	// MinBackoff - начальная задержка повтора. Ноль означает 1s.
 	MinBackoff time.Duration
@@ -46,6 +49,7 @@ type Manager struct {
 	url                string
 	topology           Topology
 	logger             *slog.Logger
+	metrics            *observability.Metrics
 	minBackoff         time.Duration
 	maxBackoff         time.Duration
 	jitter             func(time.Duration) time.Duration
@@ -110,6 +114,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		url:                cfg.URL,
 		topology:           topology,
 		logger:             logger,
+		metrics:            cfg.Metrics,
 		minBackoff:         minBackoff,
 		maxBackoff:         maxBackoff,
 		jitter:             jitter,
@@ -178,7 +183,7 @@ func (m *Manager) Run(ctx context.Context, handler ConnectionHandler) error {
 		}
 
 		if !firstConnection {
-			RecordReconnect()
+			m.metrics.IncBrokerReconnect()
 		}
 		firstConnection = false
 

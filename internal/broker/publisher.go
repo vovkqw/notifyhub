@@ -9,6 +9,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rabbitmq/amqp091-go"
+
+	"github.com/vovkqw/notifyhub/internal/observability"
 )
 
 const (
@@ -23,6 +25,7 @@ const (
 // Publisher - публикатор сообщений RabbitMQ с подтверждениями и учётом возвратов.
 type Publisher struct {
 	channel *amqp091.Channel
+	metrics *observability.Metrics
 
 	mu       sync.Mutex
 	closed   bool
@@ -65,6 +68,14 @@ func (e *UnroutableError) Is(target error) bool {
 
 // NewPublisher создаёт публикатор с одним каналом в режиме подтверждений.
 func NewPublisher(conn *Connection) (*Publisher, error) {
+	return NewPublisherWithMetrics(conn, nil)
+}
+
+// NewPublisherWithMetrics создаёт публикатор с учётом метрик.
+func NewPublisherWithMetrics(
+	conn *Connection,
+	metrics *observability.Metrics,
+) (*Publisher, error) {
 	if conn == nil || conn.IsClosed() {
 		return nil, fmt.Errorf("%w: connection is closed", ErrBrokerUnavailable)
 	}
@@ -81,6 +92,7 @@ func NewPublisher(conn *Connection) (*Publisher, error) {
 
 	publisher := &Publisher{
 		channel:      channel,
+		metrics:      metrics,
 		returns:      make(map[string]*UnroutableError),
 		returnCh:     make(chan amqp091.Return, returnBuffer),
 		returnNotify: make(chan struct{}, 1),
@@ -103,7 +115,7 @@ func (p *Publisher) Publish(ctx context.Context, exchange, routingKey string, pu
 	defer p.mu.Unlock()
 
 	if p.closed || p.channel == nil {
-		observePublish("error")
+		p.metrics.ObserveBrokerPublish("error")
 		return fmt.Errorf("%w: publisher is closed", ErrBrokerUnavailable)
 	}
 
@@ -122,7 +134,7 @@ func (p *Publisher) Publish(ctx context.Context, exchange, routingKey string, pu
 		publishing,
 	)
 	if err != nil {
-		observePublish("error")
+		p.metrics.ObserveBrokerPublish("error")
 		return fmt.Errorf(
 			"%w: publish to exchange %q with routing key %q: %w",
 			ErrBrokerUnavailable,
@@ -132,7 +144,7 @@ func (p *Publisher) Publish(ctx context.Context, exchange, routingKey string, pu
 		)
 	}
 	if confirmation == nil {
-		observePublish("error")
+		p.metrics.ObserveBrokerPublish("error")
 		return fmt.Errorf("%w: publisher confirmations are disabled", ErrBrokerUnavailable)
 	}
 
@@ -148,7 +160,7 @@ func (p *Publisher) PublishMessage(
 ) error {
 	body, err := json.Marshal(message)
 	if err != nil {
-		observePublish("error")
+		p.metrics.ObserveBrokerPublish("error")
 		return fmt.Errorf("%w: marshal message: %w", ErrInvalidArgument, err)
 	}
 
@@ -226,7 +238,7 @@ func (p *Publisher) waitConfirmation(
 
 	for {
 		if unroutable := p.takeReturn(messageID); unroutable != nil {
-			observePublish("unroutable")
+			p.metrics.ObserveBrokerPublish("unroutable")
 			return unroutable
 		}
 
@@ -234,10 +246,10 @@ func (p *Publisher) waitConfirmation(
 		case <-confirmation.Done():
 			if !confirmation.Acked() {
 				if unroutable := p.takeReturn(messageID); unroutable != nil {
-					observePublish("unroutable")
+					p.metrics.ObserveBrokerPublish("unroutable")
 					return unroutable
 				}
-				observePublish("nack")
+				p.metrics.ObserveBrokerPublish("nack")
 				return fmt.Errorf(
 					"%w: exchange %q routing key %q message %q",
 					ErrNotConfirmed,
@@ -248,7 +260,7 @@ func (p *Publisher) waitConfirmation(
 			}
 			return p.waitReturnGrace(messageID)
 		case <-ctx.Done():
-			observePublish("error")
+			p.metrics.ObserveBrokerPublish("error")
 			return fmt.Errorf(
 				"publish to exchange %q with routing key %q: %w",
 				exchange,
@@ -257,10 +269,10 @@ func (p *Publisher) waitConfirmation(
 			)
 		case <-timer.C:
 			if unroutable := p.takeReturn(messageID); unroutable != nil {
-				observePublish("unroutable")
+				p.metrics.ObserveBrokerPublish("unroutable")
 				return unroutable
 			}
-			observePublish("timeout")
+			p.metrics.ObserveBrokerPublish("timeout")
 			return fmt.Errorf(
 				"%w: exchange %q routing key %q message %q",
 				ErrConfirmTimeout,
@@ -277,7 +289,7 @@ func (p *Publisher) waitConfirmation(
 // waitReturnGrace даёт короткое окно для возврата после подтверждения.
 func (p *Publisher) waitReturnGrace(messageID string) error {
 	if unroutable := p.takeReturn(messageID); unroutable != nil {
-		observePublish("unroutable")
+		p.metrics.ObserveBrokerPublish("unroutable")
 		return unroutable
 	}
 
@@ -288,11 +300,11 @@ func (p *Publisher) waitReturnGrace(messageID string) error {
 		select {
 		case <-p.returnNotify:
 			if unroutable := p.takeReturn(messageID); unroutable != nil {
-				observePublish("unroutable")
+				p.metrics.ObserveBrokerPublish("unroutable")
 				return unroutable
 			}
 		case <-timer.C:
-			observePublish("success")
+			p.metrics.ObserveBrokerPublish("success")
 			return nil
 		}
 	}

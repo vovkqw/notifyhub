@@ -18,12 +18,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/rabbitmq/amqp091-go"
 
 	"github.com/vovkqw/notifyhub/internal/broker"
 	"github.com/vovkqw/notifyhub/internal/notification"
+	"github.com/vovkqw/notifyhub/internal/observability"
 	"github.com/vovkqw/notifyhub/internal/outbox"
 	"github.com/vovkqw/notifyhub/internal/storage/postgres"
 	"github.com/vovkqw/notifyhub/internal/store"
@@ -172,12 +172,33 @@ func newIntegrationRelay(
 ) *outbox.Relay {
 	t.Helper()
 
+	return newIntegrationRelayWithMetrics(
+		t,
+		fixture,
+		publisher,
+		relayID,
+		batchSize,
+		observability.NewMetrics(),
+	)
+}
+
+func newIntegrationRelayWithMetrics(
+	t *testing.T,
+	fixture *outboxIntegration,
+	publisher outbox.Publisher,
+	relayID string,
+	batchSize int,
+	metrics *observability.Metrics,
+) *outbox.Relay {
+	t.Helper()
+
 	relay, err := outbox.NewRelay(fixture.repo, publisher, outbox.RelayConfig{
 		RelayID:        relayID,
 		BatchSize:      batchSize,
 		PollInterval:   10 * time.Millisecond,
 		PublishTimeout: 5 * time.Second,
 		Logger:         discardLogger(),
+		Metrics:        metrics,
 	})
 	if err != nil {
 		t.Fatalf("NewRelay() error = %v", err)
@@ -857,7 +878,8 @@ func TestOutboxIntegrationMetricsAndStats(t *testing.T) {
 	ctx := context.Background()
 
 	publisher := newFakePublisher()
-	relay := newIntegrationRelay(t, fixture, publisher, uniqueRelayID("metrics"), 1)
+	metrics := observability.NewMetrics()
+	relay := newIntegrationRelayWithMetrics(t, fixture, publisher, uniqueRelayID("metrics"), 1, metrics)
 
 	failedNotificationID := createNotification(t, fixture, notification.StatusPending)
 	failedEvent := createOutboxEvent(t, fixture, failedNotificationID, time.Now().Add(-time.Second), "")
@@ -907,36 +929,36 @@ func TestOutboxIntegrationMetricsAndStats(t *testing.T) {
 		t.Errorf("stats event published_at = %s, want NULL", *state.PublishedAt)
 	}
 
-	families, err := prometheus.DefaultGatherer.Gather()
+	families, err := metrics.Registry().Gather()
 	if err != nil {
 		t.Fatalf("gather metrics: %v", err)
 	}
 
-	publishedFamily := metricFamily(t, families, "outbox_published_total")
+	publishedFamily := metricFamily(t, families, "notifyhub_outbox_published_total")
 	if publishedFamily.GetType() != dto.MetricType_COUNTER {
-		t.Errorf("outbox_published_total type = %s, want counter", publishedFamily.GetType())
+		t.Errorf("notifyhub_outbox_published_total type = %s, want counter", publishedFamily.GetType())
 	}
 	if value := counterByLabel(t, publishedFamily, "result", "success"); value <= 0 {
-		t.Errorf("outbox_published_total{result=success} = %v, want positive", value)
+		t.Errorf("notifyhub_outbox_published_total{result=success} = %v, want positive", value)
 	}
 	if value := counterByLabel(t, publishedFamily, "result", "error"); value <= 0 {
-		t.Errorf("outbox_published_total{result=error} = %v, want positive", value)
+		t.Errorf("notifyhub_outbox_published_total{result=error} = %v, want positive", value)
 	}
 
-	pendingFamily := metricFamily(t, families, "outbox_pending")
+	pendingFamily := metricFamily(t, families, "notifyhub_outbox_pending")
 	if pendingFamily.GetType() != dto.MetricType_GAUGE {
-		t.Errorf("outbox_pending type = %s, want gauge", pendingFamily.GetType())
+		t.Errorf("notifyhub_outbox_pending type = %s, want gauge", pendingFamily.GetType())
 	}
 	if len(pendingFamily.GetMetric()) == 0 {
-		t.Error("outbox_pending has no samples")
+		t.Error("notifyhub_outbox_pending has no samples")
 	}
 
-	oldestFamily := metricFamily(t, families, "outbox_oldest_age_seconds")
+	oldestFamily := metricFamily(t, families, "notifyhub_outbox_oldest_age_seconds")
 	if oldestFamily.GetType() != dto.MetricType_GAUGE {
-		t.Errorf("outbox_oldest_age_seconds type = %s, want gauge", oldestFamily.GetType())
+		t.Errorf("notifyhub_outbox_oldest_age_seconds type = %s, want gauge", oldestFamily.GetType())
 	}
 	if len(oldestFamily.GetMetric()) == 0 {
-		t.Error("outbox_oldest_age_seconds has no samples")
+		t.Error("notifyhub_outbox_oldest_age_seconds has no samples")
 	}
 }
 

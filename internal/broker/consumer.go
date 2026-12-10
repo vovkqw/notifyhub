@@ -12,6 +12,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rabbitmq/amqp091-go"
+
+	"github.com/vovkqw/notifyhub/internal/observability"
 )
 
 // ErrConsumerClosed - потребитель остановлен вызовом Close.
@@ -46,6 +48,21 @@ type Handler func(ctx context.Context, d amqp091.Delivery) Outcome
 // При ошибке доставка не подтверждается и остаётся необработанной.
 type ErrorHandler func(ctx context.Context, d amqp091.Delivery) (Outcome, error)
 
+// ConsumerOption настраивает потребителя.
+type ConsumerOption func(*consumerOptions)
+
+// consumerOptions - необязательные параметры потребителя.
+type consumerOptions struct {
+	metrics *observability.Metrics
+}
+
+// WithConsumerMetrics передаёт потребителю общие метрики приложения.
+func WithConsumerMetrics(metrics *observability.Metrics) ConsumerOption {
+	return func(options *consumerOptions) {
+		options.metrics = metrics
+	}
+}
+
 // Consumer - потребитель одной очереди со своим каналом и prefetch.
 // Экземпляр рассчитан на один канал и один вызов Run.
 type Consumer struct {
@@ -53,6 +70,7 @@ type Consumer struct {
 	handler      Handler
 	errorHandler ErrorHandler
 	logger       *slog.Logger
+	metrics      *observability.Metrics
 	tag          string
 	deliveries   <-chan amqp091.Delivery
 	cancels      <-chan string
@@ -76,8 +94,9 @@ func NewConsumer(
 	prefetch int,
 	handler Handler,
 	logger *slog.Logger,
+	opts ...ConsumerOption,
 ) (*Consumer, error) {
-	return newConsumer(conn, queue, prefetch, handler, nil, logger)
+	return newConsumer(conn, queue, prefetch, handler, nil, logger, opts...)
 }
 
 // NewConsumerWithError создаёт потребителя с обработчиком, возвращающим ошибку.
@@ -87,8 +106,9 @@ func NewConsumerWithError(
 	prefetch int,
 	handler ErrorHandler,
 	logger *slog.Logger,
+	opts ...ConsumerOption,
 ) (*Consumer, error) {
-	return newConsumer(conn, queue, prefetch, nil, handler, logger)
+	return newConsumer(conn, queue, prefetch, nil, handler, logger, opts...)
 }
 
 // newConsumer создаёт потребителя с одним из обработчиков.
@@ -99,7 +119,15 @@ func newConsumer(
 	handler Handler,
 	errorHandler ErrorHandler,
 	logger *slog.Logger,
+	opts ...ConsumerOption,
 ) (*Consumer, error) {
+	options := consumerOptions{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&options)
+		}
+	}
+
 	if conn == nil {
 		return nil, fmt.Errorf("%w: connection is nil", ErrInvalidArgument)
 	}
@@ -148,6 +176,7 @@ func newConsumer(
 		handler:      handler,
 		errorHandler: errorHandler,
 		logger:       logger,
+		metrics:      options.metrics,
 		tag:          tag,
 		deliveries:   deliveries,
 		cancels:      channel.NotifyCancel(make(chan string, 1)),
@@ -255,7 +284,7 @@ func (c *Consumer) process(ctx context.Context, delivery amqp091.Delivery) error
 	if c.errorHandler != nil {
 		outcome, handlerErr = c.invokeErrorHandler(ctx, delivery)
 		if handlerErr != nil {
-			observeConsume("error")
+			c.metrics.ObserveBrokerConsume("error")
 			c.logHandlerError(ctx, delivery, handlerErr)
 			return handlerErr
 		}
@@ -271,23 +300,23 @@ func (c *Consumer) process(ctx context.Context, delivery amqp091.Delivery) error
 
 	var processErr error
 	if c.channel == nil || c.channel.IsClosed() {
-		observeConsume("error")
+		c.metrics.ObserveBrokerConsume("error")
 		processErr = fmt.Errorf("%w: channel closed before %s", ErrBrokerUnavailable, outcome)
 	} else {
 		switch outcome {
 		case Ack:
 			if err := delivery.Ack(false); err != nil {
-				observeConsume("error")
+				c.metrics.ObserveBrokerConsume("error")
 				processErr = fmt.Errorf("%w: ack: %w", ErrBrokerUnavailable, err)
 			} else {
-				observeConsume("ack")
+				c.metrics.ObserveBrokerConsume("ack")
 			}
 		case NackDrop:
 			if err := delivery.Nack(false, false); err != nil {
-				observeConsume("error")
+				c.metrics.ObserveBrokerConsume("error")
 				processErr = fmt.Errorf("%w: nack: %w", ErrBrokerUnavailable, err)
 			} else {
-				observeConsume("nack")
+				c.metrics.ObserveBrokerConsume("nack")
 			}
 		}
 	}

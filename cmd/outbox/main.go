@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/vovkqw/notifyhub/internal/broker"
@@ -53,6 +52,8 @@ func run() error {
 		version.Version,
 		cfg.LogAddSource,
 	)
+
+	metrics := observability.NewMetrics()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -100,7 +101,7 @@ func run() error {
 
 	metricsSrv := &http.Server{
 		Addr:              cfg.MetricsAddr,
-		Handler:           healthcheck.WithMetrics(promhttp.Handler()),
+		Handler:           healthcheck.WithMetrics(metrics.Handler()),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -111,6 +112,7 @@ func run() error {
 		URL:                cfg.RabbitMQURL,
 		RetryDelays:        cfg.RetryDelays,
 		Logger:             logger,
+		Metrics:            metrics,
 		HandlerStopTimeout: cfg.ShutdownTimeout,
 	})
 	if err != nil {
@@ -121,7 +123,7 @@ func run() error {
 	// контекст обработчика отменяется, relay завершает текущую пачку,
 	// publisher закрывается, а manager переподключается и запускает relay снова.
 	handler := func(handlerCtx context.Context, conn *broker.Connection) error {
-		publisher, err := broker.NewPublisher(conn)
+		publisher, err := broker.NewPublisherWithMetrics(conn, metrics)
 		if err != nil {
 			return fmt.Errorf("create broker publisher: %w", err)
 		}
@@ -136,6 +138,7 @@ func run() error {
 			BatchSize:    cfg.OutboxBatchSize,
 			PollInterval: cfg.OutboxPollInterval,
 			Logger:       logger,
+			Metrics:      metrics,
 		})
 		if err != nil {
 			return fmt.Errorf("create outbox relay: %w", err)

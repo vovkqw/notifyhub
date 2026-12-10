@@ -13,8 +13,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 	"github.com/rabbitmq/amqp091-go"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -227,15 +225,94 @@ func stringPtr(value string) *string {
 	return &value
 }
 
-func counterValue(t *testing.T, counter prometheus.Counter) float64 {
+func metricCounterValue(
+	t *testing.T,
+	metrics *observability.Metrics,
+	name string,
+	labels map[string]string,
+) float64 {
 	t.Helper()
 
-	var metric dto.Metric
-	if err := counter.Write(&metric); err != nil {
-		t.Fatalf("read counter: %v", err)
+	families, err := metrics.Registry().Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
 	}
 
-	return metric.GetCounter().GetValue()
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+
+		var value float64
+		for _, metric := range family.GetMetric() {
+			matches := true
+			for name, want := range labels {
+				found := false
+				for _, label := range metric.GetLabel() {
+					if label.GetName() == name && label.GetValue() == want {
+						found = true
+						break
+					}
+				}
+				if !found {
+					matches = false
+					break
+				}
+			}
+			if matches {
+				value += metric.GetCounter().GetValue()
+			}
+		}
+
+		return value
+	}
+
+	return 0
+}
+
+func metricHistogramSampleCount(
+	t *testing.T,
+	metrics *observability.Metrics,
+	name string,
+	labels map[string]string,
+) uint64 {
+	t.Helper()
+
+	families, err := metrics.Registry().Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+
+		var count uint64
+		for _, metric := range family.GetMetric() {
+			matches := true
+			for labelName, want := range labels {
+				found := false
+				for _, label := range metric.GetLabel() {
+					if label.GetName() == labelName && label.GetValue() == want {
+						found = true
+						break
+					}
+				}
+				if !found {
+					matches = false
+					break
+				}
+			}
+			if matches {
+				count += metric.GetHistogram().GetSampleCount()
+			}
+		}
+
+		return count
+	}
+
+	return 0
 }
 
 func emailNotification() notification.Notification {
@@ -284,6 +361,28 @@ func newTestService(
 ) *Service {
 	t.Helper()
 
+	return newTestServiceWithMetrics(
+		t,
+		repo,
+		emailSender,
+		webhookSender,
+		publisher,
+		cfg,
+		observability.NewMetrics(),
+	)
+}
+
+func newTestServiceWithMetrics(
+	t *testing.T,
+	repo Repository,
+	emailSender EmailSender,
+	webhookSender WebhookSender,
+	publisher Publisher,
+	cfg Config,
+	metrics *observability.Metrics,
+) *Service {
+	t.Helper()
+
 	if emailSender == nil {
 		emailSender = &fakeEmailSender{}
 	}
@@ -298,6 +397,9 @@ func newTestService(
 	}
 	if cfg.RetryDelays == nil {
 		cfg.RetryDelays = testRetryDelays
+	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = metrics
 	}
 
 	service, err := NewService(repo, emailSender, webhookSender, publisher, cfg)
@@ -320,7 +422,8 @@ func TestHandleEmailSuccess(t *testing.T) {
 
 	sender := &fakeEmailSender{result: email.Result{ProviderStatus: 250}}
 	publisher := &fakePublisher{}
-	service := newTestService(t, repo, sender, nil, publisher, Config{})
+	metrics := observability.NewMetrics()
+	service := newTestServiceWithMetrics(t, repo, sender, nil, publisher, Config{}, metrics)
 
 	message := testMessage(notification.ChannelEmail, 3)
 	outcome, err := service.Handle(context.Background(), testDelivery(t, message, ""))
@@ -329,6 +432,20 @@ func TestHandleEmailSuccess(t *testing.T) {
 	}
 	if outcome != broker.Ack {
 		t.Fatalf("Handle outcome = %v, want Ack", outcome)
+	}
+
+	attempts := metricCounterValue(t, metrics, "notifyhub_delivery_attempts_total", map[string]string{
+		"channel": string(notification.ChannelEmail),
+		"outcome": string(notification.OutcomeSuccess),
+	})
+	if attempts != 1 {
+		t.Errorf("notifyhub_delivery_attempts_total = %v, want 1", attempts)
+	}
+	durations := metricHistogramSampleCount(t, metrics, "notifyhub_delivery_duration_seconds", map[string]string{
+		"channel": string(notification.ChannelEmail),
+	})
+	if durations != 1 {
+		t.Errorf("notifyhub_delivery_duration_seconds samples = %d, want 1", durations)
 	}
 
 	if len(repo.saveResults) != 1 {
@@ -403,15 +520,14 @@ func TestHandleEmailTransient(t *testing.T) {
 		err:    sendErr,
 	}
 	publisher := &fakePublisher{}
-	service := newTestService(t, repo, sender, nil, publisher, Config{})
+	metrics := observability.NewMetrics()
+	service := newTestServiceWithMetrics(t, repo, sender, nil, publisher, Config{}, metrics)
 
 	publisher.onPublish = func() {
 		if len(repo.saveResults) != 1 {
 			t.Errorf("retry published before result save: saved = %d", len(repo.saveResults))
 		}
 	}
-
-	beforeRetry := counterValue(t, retryScheduledTotal.WithLabelValues(string(notification.ChannelEmail)))
 
 	message := testMessage(notification.ChannelEmail, 3)
 	traceparent := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
@@ -474,9 +590,11 @@ func TestHandleEmailTransient(t *testing.T) {
 	if published.lastError != sendErr.Error() {
 		t.Errorf("retry last error = %q, want %q", published.lastError, sendErr.Error())
 	}
-	afterRetry := counterValue(t, retryScheduledTotal.WithLabelValues(string(notification.ChannelEmail)))
-	if afterRetry-beforeRetry != 1 {
-		t.Errorf("retry_scheduled_total delta = %v, want 1", afterRetry-beforeRetry)
+	afterRetry := metricCounterValue(t, metrics, "notifyhub_retry_scheduled_total", map[string]string{
+		"channel": string(notification.ChannelEmail),
+	})
+	if afterRetry != 1 {
+		t.Errorf("notifyhub_retry_scheduled_total = %v, want 1", afterRetry)
 	}
 	if len(sender.messages) != 1 {
 		t.Fatalf("email messages = %d, want 1", len(sender.messages))
@@ -505,14 +623,14 @@ func TestHandleEmailPermanent(t *testing.T) {
 		err:    sendErr,
 	}
 	publisher := &fakePublisher{}
-	service := newTestService(t, repo, sender, nil, publisher, Config{})
+	metrics := observability.NewMetrics()
+	service := newTestServiceWithMetrics(t, repo, sender, nil, publisher, Config{}, metrics)
 
 	publisher.onPublish = func() {
 		if len(repo.saveResults) != 1 {
 			t.Errorf("dlq published before result save: saved = %d", len(repo.saveResults))
 		}
 	}
-	beforeDLQ := counterValue(t, dlqTotal.WithLabelValues(string(notification.ChannelEmail)))
 
 	outcome, err := service.Handle(
 		context.Background(),
@@ -557,10 +675,117 @@ func TestHandleEmailPermanent(t *testing.T) {
 	if published.lastError != sendErr.Error() {
 		t.Errorf("dlq last error = %q, want %q", published.lastError, sendErr.Error())
 	}
-	afterDLQ := counterValue(t, dlqTotal.WithLabelValues(string(notification.ChannelEmail)))
-	if afterDLQ-beforeDLQ != 1 {
-		t.Errorf("dlq_total delta = %v, want 1", afterDLQ-beforeDLQ)
+	afterDLQ := metricCounterValue(t, metrics, "notifyhub_dlq_total", map[string]string{
+		"channel": string(notification.ChannelEmail),
+	})
+	if afterDLQ != 1 {
+		t.Errorf("notifyhub_dlq_total = %v, want 1", afterDLQ)
 	}
+}
+
+func TestHandleProviderErrorMetrics(t *testing.T) {
+	t.Run("email transient", func(t *testing.T) {
+		repo := newFakeRepository()
+		current := emailNotification()
+		repo.notifications[current.ID] = current
+		repo.templates["welcome"] = notification.Template{
+			Slug:    "welcome",
+			Subject: "Hello {{.name}}",
+			Body:    "Hi {{.name}}",
+		}
+
+		sender := &fakeEmailSender{
+			result: email.Result{ProviderStatus: 451},
+			err: &email.SendError{
+				Class: email.ClassTransient,
+				Code:  451,
+				Err:   errors.New("try later"),
+			},
+		}
+		metrics := observability.NewMetrics()
+		service := newTestServiceWithMetrics(t, repo, sender, nil, &fakePublisher{}, Config{}, metrics)
+
+		outcome, err := service.Handle(
+			context.Background(),
+			testDelivery(t, testMessage(notification.ChannelEmail, 1), ""),
+		)
+		if err != nil {
+			t.Fatalf("Handle: %v", err)
+		}
+		if outcome != broker.Ack {
+			t.Fatalf("Handle outcome = %v, want Ack", outcome)
+		}
+
+		got := metricCounterValue(t, metrics, "notifyhub_provider_errors_total", map[string]string{
+			"channel": string(notification.ChannelEmail),
+			"class":   "transient",
+		})
+		if got != 1 {
+			t.Errorf("notifyhub_provider_errors_total{email,transient} = %v, want 1", got)
+		}
+		wrongClass := metricCounterValue(t, metrics, "notifyhub_provider_errors_total", map[string]string{
+			"channel": string(notification.ChannelEmail),
+			"class":   "permanent",
+		})
+		if wrongClass != 0 {
+			t.Errorf("notifyhub_provider_errors_total{email,permanent} = %v, want 0", wrongClass)
+		}
+	})
+
+	t.Run("webhook permanent", func(t *testing.T) {
+		key := testSecretKey()
+		nonce, ciphertext, err := secretbox.Seal(key, []byte("top-secret"), testEndpointID[:])
+		if err != nil {
+			t.Fatalf("Seal: %v", err)
+		}
+
+		endpointID := testEndpointID
+		repo := newFakeRepository()
+		current := notification.Notification{
+			ID:                testNotificationID,
+			Channel:           notification.ChannelWebhook,
+			WebhookEndpointID: &endpointID,
+			Payload:           json.RawMessage(`{"event":"created"}`),
+			Status:            notification.StatusPending,
+		}
+		repo.notifications[current.ID] = current
+		repo.endpoints[endpointID] = notification.WebhookEndpoint{
+			ID:               endpointID,
+			URL:              "https://example.com/hook",
+			SecretNonce:      nonce,
+			SecretCiphertext: ciphertext,
+			Enabled:          true,
+		}
+
+		sender := &fakeWebhookSender{
+			err: &webhook.ProviderError{
+				Class:      webhook.Permanent,
+				StatusCode: 400,
+				Message:    "bad request",
+			},
+		}
+		metrics := observability.NewMetrics()
+		service := newTestServiceWithMetrics(t, repo, nil, sender, &fakePublisher{}, Config{}, metrics)
+
+		outcome, err := service.Handle(
+			context.Background(),
+			testDelivery(t, testMessage(notification.ChannelWebhook, 1), ""),
+		)
+		if err != nil {
+			t.Fatalf("Handle: %v", err)
+		}
+		if outcome != broker.Ack {
+			t.Fatalf("Handle outcome = %v, want Ack", outcome)
+		}
+
+		got := metricCounterValue(t, metrics, "notifyhub_provider_errors_total", map[string]string{
+			"channel": string(notification.ChannelWebhook),
+			"class":   "permanent",
+		})
+		if got != 1 {
+			t.Errorf("notifyhub_provider_errors_total{webhook,permanent} = %v, want 1", got)
+		}
+	})
 }
 
 func TestHandleTransientExhausted(t *testing.T) {
@@ -579,9 +804,9 @@ func TestHandleTransientExhausted(t *testing.T) {
 		err:    sendErr,
 	}
 	publisher := &fakePublisher{}
-	service := newTestService(t, repo, sender, nil, publisher, Config{})
+	metrics := observability.NewMetrics()
+	service := newTestServiceWithMetrics(t, repo, sender, nil, publisher, Config{}, metrics)
 
-	beforeDLQ := counterValue(t, dlqTotal.WithLabelValues(string(notification.ChannelEmail)))
 	message := testMessage(notification.ChannelEmail, 5)
 	outcome, err := service.Handle(context.Background(), testDelivery(t, message, ""))
 	if err != nil {
@@ -617,9 +842,11 @@ func TestHandleTransientExhausted(t *testing.T) {
 	if published.message.Attempt != 5 {
 		t.Errorf("dlq attempt = %d, want 5", published.message.Attempt)
 	}
-	afterDLQ := counterValue(t, dlqTotal.WithLabelValues(string(notification.ChannelEmail)))
-	if afterDLQ-beforeDLQ != 1 {
-		t.Errorf("dlq_total delta = %v, want 1", afterDLQ-beforeDLQ)
+	afterDLQ := metricCounterValue(t, metrics, "notifyhub_dlq_total", map[string]string{
+		"channel": string(notification.ChannelEmail),
+	})
+	if afterDLQ != 1 {
+		t.Errorf("notifyhub_dlq_total = %v, want 1", afterDLQ)
 	}
 }
 
@@ -836,9 +1063,9 @@ func TestHandleDuplicate(t *testing.T) {
 
 	sender := &fakeEmailSender{}
 	publisher := &fakePublisher{}
-	service := newTestService(t, repo, sender, nil, publisher, Config{})
+	metrics := observability.NewMetrics()
+	service := newTestServiceWithMetrics(t, repo, sender, nil, publisher, Config{}, metrics)
 
-	before := counterValue(t, workerDuplicateTotal)
 	outcome, err := service.Handle(
 		context.Background(),
 		testDelivery(t, testMessage(notification.ChannelEmail, 1), ""),
@@ -849,9 +1076,11 @@ func TestHandleDuplicate(t *testing.T) {
 	if outcome != broker.Ack {
 		t.Fatalf("Handle outcome = %v, want Ack", outcome)
 	}
-	after := counterValue(t, workerDuplicateTotal)
-	if after-before != 1 {
-		t.Errorf("duplicate metric delta = %v, want 1", after-before)
+	after := metricCounterValue(t, metrics, "notifyhub_worker_duplicate_total", map[string]string{
+		"channel": string(notification.ChannelEmail),
+	})
+	if after != 1 {
+		t.Errorf("notifyhub_worker_duplicate_total = %v, want 1", after)
 	}
 	if repo.lockCalls != 1 {
 		t.Errorf("lock calls = %d, want 1", repo.lockCalls)
@@ -1091,9 +1320,17 @@ func TestHandlePanicRecovery(t *testing.T) {
 
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
-	service := newTestService(t, repo, sender, nil, publisher, Config{Logger: logger})
+	metrics := observability.NewMetrics()
+	service := newTestServiceWithMetrics(
+		t,
+		repo,
+		sender,
+		nil,
+		publisher,
+		Config{Logger: logger},
+		metrics,
+	)
 
-	before := counterValue(t, workerPanicTotal)
 	outcome, err := service.Handle(
 		context.Background(),
 		testDelivery(t, testMessage(notification.ChannelEmail, 1), ""),
@@ -1104,9 +1341,9 @@ func TestHandlePanicRecovery(t *testing.T) {
 	if outcome != broker.NackDrop {
 		t.Fatalf("Handle outcome = %v, want NackDrop", outcome)
 	}
-	after := counterValue(t, workerPanicTotal)
-	if after-before != 1 {
-		t.Errorf("panic metric delta = %v, want 1", after-before)
+	after := metricCounterValue(t, metrics, "notifyhub_worker_panic_total", nil)
+	if after != 1 {
+		t.Errorf("notifyhub_worker_panic_total = %v, want 1", after)
 	}
 	if len(repo.saveResults) != 0 {
 		t.Errorf("saved attempts after panic = %d, want 0", len(repo.saveResults))

@@ -8,10 +8,9 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 
 	"github.com/vovkqw/notifyhub/internal/notification"
+	"github.com/vovkqw/notifyhub/internal/observability"
 )
 
 type recordingReplayRepository struct {
@@ -52,13 +51,14 @@ func TestServiceReplaySuccess(t *testing.T) {
 		},
 	}
 
-	service, err := NewService(repo, slog.New(slog.DiscardHandler))
+	metrics := observability.NewMetrics()
+	service, err := NewService(repo, slog.New(slog.DiscardHandler), WithMetrics(metrics))
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
 	service.newMessageID = func() uuid.UUID { return newMessageID }
 
-	before := replayCounterValue(t, replayTotal.WithLabelValues("success"))
+	before := replayCounterValue(t, metrics, "success")
 
 	request := Request{
 		NotificationID:    notificationID,
@@ -83,8 +83,8 @@ func TestServiceReplaySuccess(t *testing.T) {
 	if repo.request.Actor != "operator" || repo.request.Reason != "provider fixed" {
 		t.Errorf("repository request = %+v, want trimmed actor and reason", repo.request)
 	}
-	if got := replayCounterValue(t, replayTotal.WithLabelValues("success")) - before; got != 1 {
-		t.Errorf("replay_total{result=success} delta = %v, want 1", got)
+	if got := replayCounterValue(t, metrics, "success") - before; got != 1 {
+		t.Errorf("notifyhub_replay_total{result=success} delta = %v, want 1", got)
 	}
 }
 
@@ -93,7 +93,8 @@ func TestServiceDryRun(t *testing.T) {
 	originalMessageID := uuid.New()
 	newMessageID := uuid.New()
 	repo := &recordingReplayRepository{}
-	service, err := NewService(repo, slog.New(slog.DiscardHandler))
+	metrics := observability.NewMetrics()
+	service, err := NewService(repo, slog.New(slog.DiscardHandler), WithMetrics(metrics))
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -105,7 +106,7 @@ func TestServiceDryRun(t *testing.T) {
 		return newMessageID
 	}
 
-	before := replayCounterValue(t, replayTotal.WithLabelValues("dry_run"))
+	before := replayCounterValue(t, metrics, "dry_run")
 
 	result, err := service.DryRun(Request{
 		NotificationID:    notificationID,
@@ -135,8 +136,8 @@ func TestServiceDryRun(t *testing.T) {
 	if generated != 1 {
 		t.Errorf("newMessageID calls = %d, want 1", generated)
 	}
-	if got := replayCounterValue(t, replayTotal.WithLabelValues("dry_run")) - before; got != 1 {
-		t.Errorf("replay_total{result=dry_run} delta = %v, want 1", got)
+	if got := replayCounterValue(t, metrics, "dry_run") - before; got != 1 {
+		t.Errorf("notifyhub_replay_total{result=dry_run} delta = %v, want 1", got)
 	}
 }
 
@@ -144,42 +145,44 @@ func TestServiceReplayNotReplayable(t *testing.T) {
 	repo := &recordingReplayRepository{
 		err: fmt.Errorf("reset: %w", ErrNotReplayable),
 	}
-	service, err := NewService(repo, slog.New(slog.DiscardHandler))
+	metrics := observability.NewMetrics()
+	service, err := NewService(repo, slog.New(slog.DiscardHandler), WithMetrics(metrics))
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
 
-	skippedBefore := replayCounterValue(t, replayTotal.WithLabelValues("skipped"))
-	successBefore := replayCounterValue(t, replayTotal.WithLabelValues("success"))
+	skippedBefore := replayCounterValue(t, metrics, "skipped")
+	successBefore := replayCounterValue(t, metrics, "success")
 
 	_, err = service.Replay(context.Background(), newValidReplayRequest())
 	if !errors.Is(err, ErrNotReplayable) {
 		t.Fatalf("Replay() error = %v, want ErrNotReplayable", err)
 	}
-	if got := replayCounterValue(t, replayTotal.WithLabelValues("skipped")) - skippedBefore; got != 1 {
-		t.Errorf("replay_total{result=skipped} delta = %v, want 1", got)
+	if got := replayCounterValue(t, metrics, "skipped") - skippedBefore; got != 1 {
+		t.Errorf("notifyhub_replay_total{result=skipped} delta = %v, want 1", got)
 	}
-	if got := replayCounterValue(t, replayTotal.WithLabelValues("success")) - successBefore; got != 0 {
-		t.Errorf("replay_total{result=success} delta = %v, want 0", got)
+	if got := replayCounterValue(t, metrics, "success") - successBefore; got != 0 {
+		t.Errorf("notifyhub_replay_total{result=success} delta = %v, want 0", got)
 	}
 }
 
 func TestServiceReplayError(t *testing.T) {
 	repoErr := errors.New("database is down")
 	repo := &recordingReplayRepository{err: repoErr}
-	service, err := NewService(repo, slog.New(slog.DiscardHandler))
+	metrics := observability.NewMetrics()
+	service, err := NewService(repo, slog.New(slog.DiscardHandler), WithMetrics(metrics))
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
 
-	before := replayCounterValue(t, replayTotal.WithLabelValues("error"))
+	before := replayCounterValue(t, metrics, "error")
 
 	_, err = service.Replay(context.Background(), newValidReplayRequest())
 	if !errors.Is(err, repoErr) {
 		t.Fatalf("Replay() error = %v, want repository error", err)
 	}
-	if got := replayCounterValue(t, replayTotal.WithLabelValues("error")) - before; got != 1 {
-		t.Errorf("replay_total{result=error} delta = %v, want 1", got)
+	if got := replayCounterValue(t, metrics, "error") - before; got != 1 {
+		t.Errorf("notifyhub_replay_total{result=error} delta = %v, want 1", got)
 	}
 }
 
@@ -262,7 +265,7 @@ func TestServiceValidation(t *testing.T) {
 				repo:         test.repo,
 				logger:       slog.New(slog.DiscardHandler),
 				newMessageID: uuid.New,
-				metrics:      replayTotal,
+				metrics:      observability.NewMetrics(),
 			}
 
 			if _, err := service.Replay(context.Background(), request); err == nil {
@@ -280,7 +283,11 @@ func TestServiceValidation(t *testing.T) {
 
 func TestServiceNewMessageIDInjection(t *testing.T) {
 	repo := &recordingReplayRepository{}
-	service, err := NewService(repo, slog.New(slog.DiscardHandler))
+	service, err := NewService(
+		repo,
+		slog.New(slog.DiscardHandler),
+		WithMetrics(observability.NewMetrics()),
+	)
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -340,13 +347,27 @@ func newValidReplayRequest() Request {
 	}
 }
 
-func replayCounterValue(t *testing.T, counter prometheus.Counter) float64 {
+// replayCounterValue возвращает notifyhub_replay_total для результата.
+func replayCounterValue(t *testing.T, metrics *observability.Metrics, result string) float64 {
 	t.Helper()
 
-	var metric dto.Metric
-	if err := counter.Write(&metric); err != nil {
-		t.Fatalf("counter.Write() error = %v", err)
+	families, err := metrics.Registry().Gather()
+	if err != nil {
+		t.Fatalf("Gather() error = %v", err)
 	}
 
-	return metric.GetCounter().GetValue()
+	for _, family := range families {
+		if family.GetName() != "notifyhub_replay_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "result" && label.GetValue() == result {
+					return metric.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+
+	return 0
 }

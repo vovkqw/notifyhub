@@ -9,6 +9,7 @@ import (
 	notifyv1 "github.com/vovkqw/notifyhub/gen/notify/v1"
 	"github.com/vovkqw/notifyhub/internal/config"
 	"github.com/vovkqw/notifyhub/internal/notification"
+	"github.com/vovkqw/notifyhub/internal/observability"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
@@ -28,6 +29,7 @@ type Server struct {
 type serverOptions struct {
 	notificationService    *notification.Service
 	webhookEndpointService *notification.WebhookEndpointService
+	metrics                *observability.Metrics
 }
 
 // ServerOption настраивает сервисы, которые регистрирует NewServer.
@@ -44,6 +46,13 @@ func WithNotificationService(svc *notification.Service) ServerOption {
 func WithWebhookEndpointService(svc *notification.WebhookEndpointService) ServerOption {
 	return func(options *serverOptions) {
 		options.webhookEndpointService = svc
+	}
+}
+
+// WithMetrics задаёт метрики gRPC-запросов.
+func WithMetrics(metrics *observability.Metrics) ServerOption {
+	return func(options *serverOptions) {
+		options.metrics = metrics
 	}
 }
 
@@ -69,6 +78,7 @@ func NewServer(cfg config.Config, logger *slog.Logger, opts ...ServerOption) (*S
 	grpcServer := grpc.NewServer(
 		grpc.StatsHandler(otelgrpc.NewServerHandler()),
 		grpc.ChainUnaryInterceptor(
+			metricsUnaryInterceptor(options.metrics),
 			recoveryInterceptor(logger),
 			requestIDInterceptor(),
 			loggingInterceptor(logger),

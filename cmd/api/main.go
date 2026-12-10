@@ -74,6 +74,8 @@ func run() error {
 		}
 	}()
 
+	metrics := observability.NewMetrics()
+
 	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return fmt.Errorf("create database pool: %w", err)
@@ -89,6 +91,7 @@ func run() error {
 	notificationService := notification.NewService(
 		notificationStore,
 		notification.WithIdempotencyTTL(cfg.IdempotencyTTL),
+		notification.WithMetrics(metrics),
 	)
 
 	webhookEndpointRepository := postgres.NewWebhookEndpointRepository(notificationStore)
@@ -108,13 +111,14 @@ func run() error {
 		logger,
 		api.WithNotificationService(notificationService),
 		api.WithWebhookEndpointService(webhookEndpointService),
+		api.WithMetrics(metrics),
 	)
 	if err != nil {
 		_ = lis.Close()
 		return fmt.Errorf("create api server: %w", err)
 	}
 
-	gw, err := gateway.New(ctx, cfg.GRPCAddr, logger)
+	gw, err := gateway.New(ctx, cfg.GRPCAddr, logger, gateway.WithMetrics(metrics))
 	if err != nil {
 		apiSrv.GRPC.Stop()
 		if closeErr := lis.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
@@ -134,7 +138,7 @@ func run() error {
 
 	metricsSrv := &http.Server{
 		Addr:              cfg.MetricsAddr,
-		Handler:           healthcheck.WithMetrics(gateway.MetricsHandler()),
+		Handler:           healthcheck.WithMetrics(metrics.Handler()),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,

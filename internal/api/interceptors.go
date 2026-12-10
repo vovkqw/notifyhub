@@ -11,6 +11,7 @@ import (
 	"buf.build/go/protovalidate"
 	"github.com/google/uuid"
 	notifyv1 "github.com/vovkqw/notifyhub/gen/notify/v1"
+	"github.com/vovkqw/notifyhub/internal/observability"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -86,6 +87,23 @@ func requestIDInterceptor() grpc.UnaryServerInterceptor {
 		ctx = context.WithValue(ctx, requestIDContextKey{}, requestID)
 		_ = grpc.SetHeader(ctx, metadata.Pairs(requestIDMetadataKey, requestID))
 		return handler(ctx, req)
+	}
+}
+
+// metricsUnaryInterceptor - самый внешний интерсептор: фиксирует полный метод,
+// итоговый код и длительность, включая ошибки auth, idempotency и validation.
+// В метки попадают только метод и код, без идентификаторов и payload.
+func metricsUnaryInterceptor(metrics *observability.Metrics) grpc.UnaryServerInterceptor {
+	return func(
+		ctx context.Context,
+		req any,
+		info *grpc.UnaryServerInfo,
+		handler grpc.UnaryHandler,
+	) (any, error) {
+		started := time.Now()
+		resp, err := handler(ctx, req)
+		metrics.ObserveGRPC(info.FullMethod, status.Code(err).String(), time.Since(started))
+		return resp, err
 	}
 }
 

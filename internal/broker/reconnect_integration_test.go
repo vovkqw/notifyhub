@@ -12,6 +12,7 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 
 	"github.com/vovkqw/notifyhub/internal/broker"
+	"github.com/vovkqw/notifyhub/internal/observability"
 )
 
 func TestManagerReconnectIntegration(t *testing.T) {
@@ -27,9 +28,11 @@ func TestManagerReconnectIntegration(t *testing.T) {
 		t.Fatalf("get amqp url: %v", err)
 	}
 
+	metrics := observability.NewMetrics()
 	manager, err := broker.NewManager(broker.ManagerConfig{
 		URL:         amqpURL,
 		RetryDelays: []time.Duration{testRetryDelay},
+		Metrics:     metrics,
 		MinBackoff:  10 * time.Millisecond,
 		MaxBackoff:  50 * time.Millisecond,
 		Jitter: func(delay time.Duration) time.Duration {
@@ -42,7 +45,7 @@ func TestManagerReconnectIntegration(t *testing.T) {
 		t.Fatalf("NewManager() error = %v", err)
 	}
 
-	before := reconnectMetricValue(t)
+	before := reconnectCounterValue(t, metrics.Registry())
 
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -75,9 +78,9 @@ func TestManagerReconnectIntegration(t *testing.T) {
 		t.Fatal("second connection is closed")
 	}
 
-	after := reconnectMetricValue(t)
+	after := reconnectCounterValue(t, metrics.Registry())
 	if after <= before {
-		t.Errorf("broker_reconnects_total = %v, want greater than %v", after, before)
+		t.Errorf("notifyhub_broker_reconnects_total = %v, want greater than %v", after, before)
 	}
 
 	stop()
@@ -117,21 +120,21 @@ func waitManagerConnection(
 	return nil
 }
 
-func reconnectMetricValue(t *testing.T) float64 {
+func reconnectCounterValue(t *testing.T, gatherer prometheus.Gatherer) float64 {
 	t.Helper()
 
-	families, err := prometheus.DefaultGatherer.Gather()
+	families, err := gatherer.Gather()
 	if err != nil {
 		t.Fatalf("gather metrics: %v", err)
 	}
 
-	family := findMetricFamily(families, "broker_reconnects_total")
+	family := findMetricFamily(families, "notifyhub_broker_reconnects_total")
 	if family == nil {
-		t.Fatal("broker_reconnects_total metric is missing")
+		t.Fatal("notifyhub_broker_reconnects_total metric is missing")
 	}
 	metrics := family.GetMetric()
 	if len(metrics) == 0 {
-		t.Fatal("broker_reconnects_total has no values")
+		t.Fatal("notifyhub_broker_reconnects_total has no values")
 	}
 
 	return metrics[0].GetCounter().GetValue()

@@ -58,6 +58,7 @@ type Config struct {
 	RetryDelays      []time.Duration
 	WebhookSecretKey []byte
 	Logger           *slog.Logger
+	Metrics          *observability.Metrics
 }
 
 // Service доставляет уведомления и сохраняет результаты попыток.
@@ -70,6 +71,7 @@ type Service struct {
 	retryPlan        *RetryPlan
 	webhookSecretKey []byte
 	logger           *slog.Logger
+	metrics          *observability.Metrics
 }
 
 // NewService проверяет зависимости и создаёт обработчик доставки.
@@ -129,6 +131,7 @@ func NewService(
 		retryPlan:        retryPlan,
 		webhookSecretKey: bytes.Clone(cfg.WebhookSecretKey),
 		logger:           logger,
+		metrics:          cfg.Metrics,
 	}, nil
 }
 
@@ -140,7 +143,7 @@ func (s *Service) Handle(ctx context.Context, delivery amqp091.Delivery) (outcom
 	defer func() {
 		recovered := recover()
 		if recovered != nil {
-			workerPanicTotal.Inc()
+			s.metrics.IncWorkerPanic()
 			attrs := deliveryLogAttrs(delivery)
 			attrs = append(attrs, slog.String("panic_type", fmt.Sprintf("%T", recovered)))
 			s.logger.ErrorContext(ctx, "worker delivery panic recovered", attrs...)
@@ -196,7 +199,7 @@ func (s *Service) Handle(ctx context.Context, delivery amqp091.Delivery) (outcom
 		return broker.Ack, lockErr
 	}
 	if !acquired {
-		workerDuplicateTotal.Inc()
+		s.metrics.IncWorkerDuplicate(string(message.Channel))
 		s.logMessage(ctx, slog.LevelInfo, "worker duplicate delivery skipped", message,
 			slog.String("reason", "lock_not_acquired"),
 		)
@@ -279,7 +282,11 @@ func (s *Service) deliver(ctx context.Context, message broker.Message, tracepare
 		return fmt.Errorf("save result for notification %s: %w", message.NotificationID, err)
 	}
 
-	observeDelivery(string(message.Channel), string(attempt.Result.Outcome))
+	s.metrics.ObserveDelivery(
+		string(message.Channel),
+		string(attempt.Result.Outcome),
+		attempt.Result.Duration,
+	)
 	s.logAttempt(ctx, message, attempt)
 
 	switch attempt.Action {
@@ -492,7 +499,10 @@ func (s *Service) deliverEmail(
 		string(current.Payload),
 	)
 
-	return providerStatus, newProviderFailure(sendErr, errorText)
+	failure := newProviderFailure(sendErr, errorText)
+	s.metrics.IncProviderError(string(notification.ChannelEmail), providerErrorClass(failure))
+
+	return providerStatus, failure
 }
 
 // deliverWebhook расшифровывает секрет endpoint и вызывает webhook-провайдера.
@@ -582,7 +592,10 @@ func (s *Service) deliverWebhook(
 		string(current.Payload),
 	)
 
-	return providerStatus, newProviderFailure(sendErr, errorText)
+	failure := newProviderFailure(sendErr, errorText)
+	s.metrics.IncProviderError(string(notification.ChannelWebhook), providerErrorClass(failure))
+
+	return providerStatus, failure
 }
 
 // publishRetry публикует сообщение повтора после успешного сохранения попытки.
@@ -626,7 +639,7 @@ func (s *Service) publishRetry(
 		)
 	}
 
-	observeRetryScheduled(string(message.Channel))
+	s.metrics.IncRetryScheduled(string(message.Channel))
 	s.logMessage(ctx, slog.LevelInfo, "worker retry scheduled", message,
 		slog.Int("next_attempt", attempt.NextAttempt),
 		slog.Int64("delay_ms", attempt.RetryDelay.Milliseconds()),
@@ -677,7 +690,7 @@ func (s *Service) publishDLQ(
 		)
 	}
 
-	observeDLQ(string(message.Channel))
+	s.metrics.IncDLQ(string(message.Channel))
 	s.logMessage(ctx, slog.LevelInfo, "worker delivery sent to dlq", message,
 		slog.String("class", attempt.Class.String()),
 		slog.String("reason", attempt.Reason),
@@ -685,6 +698,15 @@ func (s *Service) publishDLQ(
 	)
 
 	return nil
+}
+
+// providerErrorClass возвращает метку класса ошибки провайдера.
+func providerErrorClass(err error) string {
+	if Classify(err) == ClassPermanent {
+		return ClassPermanent.String()
+	}
+
+	return ClassTransient.String()
 }
 
 // statusPointer преобразует статус провайдера в указатель.

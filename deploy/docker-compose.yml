@@ -7,6 +7,7 @@ networks:
 volumes:
   pg_data:
   rabbit_data:
+  prom_data:
 
 x-app-environment: &app-environment
   DATABASE_URL: postgres://notifyhub:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/notifyhub?sslmode=disable
@@ -198,6 +199,31 @@ services:
       retries: 6
       start_period: 10s
     stop_grace_period: 20s
+    restart: unless-stopped
+    networks:
+      - notifyhub
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    container_name: notifyhub-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-lifecycle
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prom_data:/prometheus
+    ports:
+      - "9090:9090"
+    depends_on:
+      api:
+        condition: service_healthy
+      outbox:
+        condition: service_healthy
+      worker:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
     restart: unless-stopped
     networks:
       - notifyhub

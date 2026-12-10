@@ -149,6 +149,8 @@ Retry и DLQ переносят trace-контекст: worker публикуе�
 4. `cmd/replay` (`make replay`) читает DLQ с manual ack. Dry-run печатает план и возвращает сообщения через `Nack(requeue=true)`, не меняя БД. Фактический replay требует `--yes` и сбрасывает `failed`/`dead` в `pending`, `attempts=0`, `last_error=NULL`; в одной транзакции создаются новое событие `outbox(delivery)` с новым delivery ID и строка `replay_audit`. Исходное DLQ-сообщение подтверждается только после commit.
 5. Старое сообщение повторно в `notify.delivery` не публикуется. Повторный replay уведомления в `pending` или `delivered` пропускается и подтверждается без новой доставки. Audit хранится 90 дней (`RETENTION_REPLAY_AUDIT`), очистка выполняется janitor.
 
+`notifyhub_replay_total{result}` учитывает результаты `success`, `skipped`, `error` и `dry_run`. Метрика создаётся процессом `cmd/replay`; это one-shot CLI без HTTP-сервера, поэтому Prometheus её не скрейпит.
+
 ## Publisher и Consumer
 
 Publisher использует отдельный channel в confirm mode и сериализует публикации mutex-ом. Каждая публикация выполняется с `delivery_mode=2` и `mandatory=true`, ждёт `DeferredConfirmation` до 5 секунд и возвращает ошибку при nack, таймауте или `basic.return` для unroutable сообщения. Возвраты сопоставляются по `MessageId`. `Close` закрывает channel в пределах 10 секунд и не закрывает общее соединение.
@@ -161,19 +163,22 @@ Consumer открывает отдельный channel на каждый экз�
 
 | Метрика | Labels | Смысл |
 |---|---|---|
-| `broker_publish_total` | `result` | Публикации: `success`, `error`, `unroutable`, `nack`, `timeout` |
-| `broker_consume_total` | `result` | Обработка: `ack`, `nack`, `error` |
-| `broker_reconnects_total` | - | Переподключения к broker |
+| `notifyhub_broker_publish_total` | `result` | Публикации: `success`, `error`, `unroutable`, `nack`, `timeout` |
+| `notifyhub_broker_consume_total` | `result` | Обработка: `ack`, `nack`, `error` |
+| `notifyhub_broker_reconnects_total` | - | Переподключения к broker |
 
 Метрики worker:
 
 | Метрика | Labels | Смысл |
 |---|---|---|
-| `delivery_attempts_total` | `channel`, `outcome` | Попытки доставки: `success`, `transient_error`, `permanent_error` |
-| `retry_scheduled_total` | `channel` | Запланированные retry |
-| `dlq_total` | `channel` | Публикации в DLQ |
-| `worker_duplicate_total` | - | Доставки, пропущенные из-за занятого advisory lock |
-| `worker_panic_total` | - | Восстановленные паники worker |
+| `notifyhub_delivery_attempts_total` | `channel`, `outcome` | Попытки доставки: `success`, `transient_error`, `permanent_error` |
+| `notifyhub_delivery_duration_seconds` | `channel` | Гистограмма длительности доставки |
+| `notifyhub_retry_scheduled_total` | `channel` | Запланированные retry |
+| `notifyhub_dlq_total` | `channel` | Публикации в DLQ |
+| `notifyhub_worker_in_flight` | `channel` | Доставки в обработке; растёт перед handler и уменьшается после него |
+| `notifyhub_worker_duplicate_total` | `channel` | Доставки, пропущенные из-за занятого advisory lock |
+| `notifyhub_provider_errors_total` | `channel`, `class` | Ошибки провайдера: `transient`, `permanent` |
+| `notifyhub_worker_panic_total` | - | Восстановленные паники worker |
 
 ## Outbox relay
 
@@ -189,19 +194,29 @@ Janitor запускается раз в минуту под `pg_try_advisory_xa
 
 | Метрика | Labels | Смысл |
 |---|---|---|
-| `outbox_pending` | - | Число неопубликованных событий |
-| `outbox_oldest_age_seconds` | - | Возраст самой старой готовой к публикации строки |
-| `outbox_published_total` | `result` | Публикации: `success`, `error` |
+| `notifyhub_outbox_pending` | - | Число неопубликованных событий, включая claimed и ещё не наступившие по `available_at` |
+| `notifyhub_outbox_oldest_age_seconds` | - | Возраст самой старой готовой к публикации строки |
+| `notifyhub_outbox_published_total` | `result` | Публикации: `success`, `error` |
+
+Gauge outbox обновляются после пачки, но не чаще раза в 5 секунд: SQL со статистикой троттлится, поэтому значения могут отставать от БД до 5 секунд.
 
 ## Декларация и переподключение
 
 Сервисы вызывают один builder с одинаковым `RETRY_DELAYS` и идемпотентно объявляют exchanges, queues и bindings при старте и после каждого переподключения. Повторная декларация с теми же аргументами завершается успешно.
 
-Подключением управляет `broker.Manager`. На каждом новом соединении manager заново объявляет топологию, затем запускает per-connection handler: worker создаёт publisher и N consumers, outbox - publisher и relay. Backoff после потери связи растёт с 1s до 30s с джиттером 50-100%, метрика `broker_reconnects_total` считает успешные переподключения. Publisher живёт в рамках соединения: при обрыве старый channel закрывается, после reconnect создаётся новый. Сообщения публикуются с `delivery_mode=2` (persistent); неопубликованные события остаются в outbox, а unacked доставки возвращаются в очередь.
+Подключением управляет `broker.Manager`. На каждом новом соединении manager заново объявляет топологию, затем запускает per-connection handler: worker создаёт publisher и N consumers, outbox - publisher и relay. Backoff после потери связи растёт с 1s до 30s с джиттером 50-100%, метрика `notifyhub_broker_reconnects_total` считает успешные переподключения. Publisher живёт в рамках соединения: при обрыве старый channel закрывается, после reconnect создаётся новый. Сообщения публикуются с `delivery_mode=2` (persistent); неопубликованные события остаются в outbox, а unacked доставки возвращаются в очередь.
 
 Если exchange или queue уже существует с другими аргументами, RabbitMQ возвращает `PRECONDITION_FAILED` и закрывает channel. При изменении аргументов нужно менять имя exchange или queue либо версионировать его.
 
 Имена retry-очередей содержат метку задержки, поэтому изменённый набор задержек добавляет новые retry-очереди. Старые очереди остаются, пока их не удалить.
+
+## Prometheus
+
+Compose запускает `prom/prometheus:v3.5.0` с конфигом `deploy/prometheus/prometheus.yml` на `http://localhost:9090`. Prometheus скрейпит приложения каждые 15 секунд: job `api` - `api:9191`, `outbox` - `outbox:9192`, `worker` - `worker:9193`; job `rabbitmq` забирает plugin-метрики с `rabbitmq:15692`. История хранится в volume `prom_data`: `make down` её сохраняет, `make down-v` удаляет.
+
+Метрики RabbitMQ: `rabbitmq_queue_messages_ready`, `rabbitmq_queue_messages_unacked`, `rabbitmq_queue_consumers`, `rabbitmq_connections`. Per-object metrics в `deploy/rabbitmq/rabbitmq.conf` выключены, поэтому значения агрегированы по очередям и соединениям.
+
+`api`, `outbox` и `worker` используют один центральный `Metrics` с приватным реестром и префиксом `notifyhub_`. Скалярные gauge есть во всех этих процессах, поэтому для outbox gauge используется `job="outbox"`, для `notifyhub_worker_in_flight` - `job="worker"`. Серии `CounterVec` появляются только после первого использования. `/metrics` и Prometheus не имеют аутентификации и рассчитаны на локальный стенд.
 
 ## Локальная проверка
 

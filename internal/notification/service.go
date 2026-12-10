@@ -56,6 +56,7 @@ type Service struct {
 	store          *store.Store
 	now            func() time.Time
 	idempotencyTTL time.Duration
+	metrics        *observability.Metrics
 }
 
 // Option настраивает Service при создании.
@@ -68,6 +69,13 @@ func WithIdempotencyTTL(ttl time.Duration) Option {
 		if ttl > 0 {
 			s.idempotencyTTL = ttl
 		}
+	}
+}
+
+// WithMetrics задаёт метрики создания уведомлений и идемпотентности.
+func WithMetrics(metrics *observability.Metrics) Option {
+	return func(s *Service) {
+		s.metrics = metrics
 	}
 }
 
@@ -179,6 +187,9 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (result Notificati
 	if err != nil {
 		return s.resolveCreateError(ctx, in.IdempotencyKey, plan.requestHash, err)
 	}
+
+	s.metrics.IncIdempotency("miss")
+	s.metrics.IncNotificationCreated(string(plan.channel), string(plan.status))
 
 	return notificationFromStore(created), nil
 }
@@ -504,6 +515,8 @@ func (s *Service) resolveCreateError(ctx context.Context, key string, requestHas
 	}
 
 	if !bytes.Equal(existing.RequestHash, requestHash) {
+		s.metrics.IncIdempotency("conflict")
+
 		return Notification{}, fmt.Errorf("create notification: %w", ErrIdempotencyConflict)
 	}
 
@@ -511,6 +524,8 @@ func (s *Service) resolveCreateError(ctx context.Context, key string, requestHas
 	if err != nil {
 		return Notification{}, fmt.Errorf("get notification after idempotent replay: %w", err)
 	}
+
+	s.metrics.IncIdempotency("hit")
 
 	return notificationFromStore(row), nil
 }

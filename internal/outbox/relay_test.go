@@ -28,6 +28,7 @@ import (
 
 	"github.com/vovkqw/notifyhub/internal/broker"
 	"github.com/vovkqw/notifyhub/internal/notification"
+	"github.com/vovkqw/notifyhub/internal/observability"
 )
 
 type fakeRelayRepository struct {
@@ -208,6 +209,12 @@ func TestNewRelayDefaults(t *testing.T) {
 	if relay.publishTimeout != defaultPublishTimeout {
 		t.Errorf("publishTimeout = %s, want %s", relay.publishTimeout, defaultPublishTimeout)
 	}
+	if relay.statsInterval != defaultStatsInterval {
+		t.Errorf("statsInterval = %s, want %s", relay.statsInterval, defaultStatsInterval)
+	}
+	if !relay.lastStats.IsZero() {
+		t.Errorf("lastStats = %s, want zero", relay.lastStats)
+	}
 	if relay.markTimeout != defaultMarkTimeout {
 		t.Errorf("markTimeout = %s, want %s", relay.markTimeout, defaultMarkTimeout)
 	}
@@ -230,12 +237,14 @@ func TestNewRelayDefaults(t *testing.T) {
 
 func TestNewRelayKeepsCustomValues(t *testing.T) {
 	logger := discardLogger()
+	metrics := observability.NewMetrics()
 	relay, err := NewRelay(&fakeRelayRepository{}, &fakePublisher{}, RelayConfig{
 		RelayID:        "relay",
 		BatchSize:      7,
 		PollInterval:   2 * time.Second,
 		PublishTimeout: 3 * time.Second,
 		Logger:         logger,
+		Metrics:        metrics,
 	})
 	if err != nil {
 		t.Fatalf("NewRelay() error = %v", err)
@@ -246,6 +255,9 @@ func TestNewRelayKeepsCustomValues(t *testing.T) {
 	}
 	if relay.logger != logger {
 		t.Error("custom logger not preserved")
+	}
+	if relay.metrics != metrics {
+		t.Error("custom metrics not preserved")
 	}
 }
 
@@ -892,35 +904,115 @@ func TestRelayRunStopsOnCancel(t *testing.T) {
 	}
 }
 
-func TestMetricsHelpers(t *testing.T) {
-	pendingBefore := gaugeValue(t, outboxPending)
-	oldestBefore := gaugeValue(t, outboxOldestAge)
-	defer func() {
-		outboxPending.Set(pendingBefore)
-		outboxOldestAge.Set(oldestBefore)
-	}()
+func TestRelayRunOnceUpdatesMetrics(t *testing.T) {
+	repo := &fakeRelayRepository{stats: Stats{Pending: 7, OldestAge: 1500 * time.Millisecond}}
+	relay := newTestRelay(t, repo, &fakePublisher{})
+	repo.events = []notification.OutboxEvent{newDeliveryEvent(t, "email")}
 
-	setOutboxStats(Stats{Pending: 7, OldestAge: 1500 * time.Millisecond})
-
-	if got := gaugeValue(t, outboxPending); got != 7 {
-		t.Errorf("outbox_pending = %v, want 7", got)
-	}
-	if got := gaugeValue(t, outboxOldestAge); got != 1.5 {
-		t.Errorf("outbox_oldest_age_seconds = %v, want 1.5", got)
+	if _, err := relay.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
 	}
 
-	successCounter := outboxPublishedTotal.WithLabelValues("success")
-	successBefore := counterValue(t, successCounter)
-	observeOutboxPublished("success")
-	if got := counterValue(t, successCounter) - successBefore; got != 1 {
-		t.Errorf("outbox_published_total{result=success} delta = %v, want 1", got)
+	families := gatherMetricFamilies(t, relay.metrics.Registry())
+	if got := gaugeValue(t, families, "notifyhub_outbox_pending"); got != 7 {
+		t.Errorf("notifyhub_outbox_pending = %v, want 7", got)
+	}
+	if got := gaugeValue(t, families, "notifyhub_outbox_oldest_age_seconds"); got != 1.5 {
+		t.Errorf("notifyhub_outbox_oldest_age_seconds = %v, want 1.5", got)
+	}
+	if got := counterValue(t, families, "notifyhub_outbox_published_total", "result", "success"); got != 1 {
+		t.Errorf("notifyhub_outbox_published_total{result=success} = %v, want 1", got)
+	}
+}
+
+func TestRelayRunOnceCountsPublishError(t *testing.T) {
+	repo := &fakeRelayRepository{}
+	relay := newTestRelay(t, repo, &fakePublisher{err: errors.New("publish failed")})
+	repo.events = []notification.OutboxEvent{newDeliveryEvent(t, "email")}
+
+	if _, err := relay.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
 	}
 
-	errorCounter := outboxPublishedTotal.WithLabelValues("error")
-	errorBefore := counterValue(t, errorCounter)
-	observeOutboxPublished("error")
-	if got := counterValue(t, errorCounter) - errorBefore; got != 1 {
-		t.Errorf("outbox_published_total{result=error} delta = %v, want 1", got)
+	families := gatherMetricFamilies(t, relay.metrics.Registry())
+	if got := counterValue(t, families, "notifyhub_outbox_published_total", "result", "error"); got != 1 {
+		t.Errorf("notifyhub_outbox_published_total{result=error} = %v, want 1", got)
+	}
+}
+
+func TestRelayStatsThrottle(t *testing.T) {
+	repo := &fakeRelayRepository{stats: Stats{Pending: 3, OldestAge: time.Second}}
+	relay := newTestRelay(t, repo, &fakePublisher{})
+
+	now := time.Unix(10_000, 0).UTC()
+	relay.now = func() time.Time { return now }
+
+	if _, err := relay.RunOnce(context.Background()); err != nil {
+		t.Fatalf("first RunOnce() error = %v", err)
+	}
+	if repo.statsCalls != 1 {
+		t.Fatalf("Stats() calls = %d, want 1", repo.statsCalls)
+	}
+
+	now = now.Add(4 * time.Second)
+	if _, err := relay.RunOnce(context.Background()); err != nil {
+		t.Fatalf("second RunOnce() error = %v", err)
+	}
+	if repo.statsCalls != 1 {
+		t.Errorf("Stats() calls within interval = %d, want 1", repo.statsCalls)
+	}
+
+	now = now.Add(time.Second)
+	repo.stats = Stats{Pending: 9, OldestAge: 2 * time.Second}
+	if _, err := relay.RunOnce(context.Background()); err != nil {
+		t.Fatalf("third RunOnce() error = %v", err)
+	}
+	if repo.statsCalls != 2 {
+		t.Errorf("Stats() calls after interval = %d, want 2", repo.statsCalls)
+	}
+
+	families := gatherMetricFamilies(t, relay.metrics.Registry())
+	if got := gaugeValue(t, families, "notifyhub_outbox_pending"); got != 9 {
+		t.Errorf("notifyhub_outbox_pending after refresh = %v, want 9", got)
+	}
+}
+
+func TestRelayStatsErrorDoesNotStartThrottle(t *testing.T) {
+	repo := &fakeRelayRepository{statsErr: errors.New("stats failed")}
+	relay := newTestRelay(t, repo, &fakePublisher{})
+
+	now := time.Unix(20_000, 0).UTC()
+	relay.now = func() time.Time { return now }
+
+	if _, err := relay.RunOnce(context.Background()); err == nil {
+		t.Fatal("first RunOnce() error = nil, want stats error")
+	}
+	if repo.statsCalls != 1 {
+		t.Fatalf("Stats() calls = %d, want 1", repo.statsCalls)
+	}
+
+	repo.statsErr = nil
+	if _, err := relay.RunOnce(context.Background()); err != nil {
+		t.Fatalf("second RunOnce() error = %v, want nil", err)
+	}
+	if repo.statsCalls != 2 {
+		t.Errorf("Stats() calls after error = %d, want 2", repo.statsCalls)
+	}
+}
+
+func TestRelayNilMetricsSafe(t *testing.T) {
+	repo := &fakeRelayRepository{stats: Stats{Pending: 1}}
+	relay, err := NewRelay(repo, &fakePublisher{}, RelayConfig{
+		RelayID: "relay-test",
+		Logger:  discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewRelay() error = %v", err)
+	}
+	repo.events = []notification.OutboxEvent{newDeliveryEvent(t, "email")}
+
+	if _, err := relay.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
 	}
 }
 
@@ -985,6 +1077,7 @@ func newTestRelay(t *testing.T, repo Repository, publisher Publisher) *Relay {
 	relay, err := NewRelay(repo, publisher, RelayConfig{
 		RelayID: "relay-test",
 		Logger:  discardLogger(),
+		Metrics: observability.NewMetrics(),
 	})
 	if err != nil {
 		t.Fatalf("NewRelay() error = %v", err)
@@ -1028,24 +1121,54 @@ func pointer(value string) *string {
 	return &value
 }
 
-func gaugeValue(t *testing.T, gauge prometheus.Gauge) float64 {
+func gatherMetricFamilies(t *testing.T, gatherer prometheus.Gatherer) map[string]*dto.MetricFamily {
 	t.Helper()
 
-	var metric dto.Metric
-	if err := gauge.Write(&metric); err != nil {
-		t.Fatalf("gauge.Write() error = %v", err)
+	families, err := gatherer.Gather()
+	if err != nil {
+		t.Fatalf("Gather() error = %v", err)
 	}
 
-	return metric.GetGauge().GetValue()
+	result := make(map[string]*dto.MetricFamily, len(families))
+	for _, family := range families {
+		result[family.GetName()] = family
+	}
+
+	return result
 }
 
-func counterValue(t *testing.T, counter prometheus.Counter) float64 {
+func gaugeValue(t *testing.T, families map[string]*dto.MetricFamily, name string) float64 {
 	t.Helper()
 
-	var metric dto.Metric
-	if err := counter.Write(&metric); err != nil {
-		t.Fatalf("counter.Write() error = %v", err)
+	family, ok := families[name]
+	if !ok || len(family.GetMetric()) == 0 {
+		t.Fatalf("metric %q not found", name)
 	}
 
-	return metric.GetCounter().GetValue()
+	return family.GetMetric()[0].GetGauge().GetValue()
+}
+
+func counterValue(
+	t *testing.T,
+	families map[string]*dto.MetricFamily,
+	name, labelName, labelValue string,
+) float64 {
+	t.Helper()
+
+	family, ok := families[name]
+	if !ok {
+		t.Fatalf("metric %q not found", name)
+	}
+
+	for _, metric := range family.GetMetric() {
+		for _, label := range metric.GetLabel() {
+			if label.GetName() == labelName && label.GetValue() == labelValue {
+				return metric.GetCounter().GetValue()
+			}
+		}
+	}
+
+	t.Fatalf("metric %q with %s=%q not found", name, labelName, labelValue)
+
+	return 0
 }
