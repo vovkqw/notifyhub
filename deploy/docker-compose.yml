@@ -65,6 +65,24 @@ services:
     networks:
       - notifyhub
 
+  webhook-receiver:
+    image: golang:1.27-alpine
+    container_name: notifyhub-webhook-receiver
+    profiles: ["demo"]
+    working_dir: /src
+    volumes:
+      - ..:/src:ro
+    command: go run ./tools/webhook-receiver
+    environment:
+      PORT: "8088"
+      SECRET: ${WEBHOOK_RECEIVER_SECRET:-}
+      STATUS: ${WEBHOOK_RECEIVER_STATUS:-200}
+      DELAY: ${WEBHOOK_RECEIVER_DELAY:-0s}
+    ports:
+      - "8090:8088"
+    networks:
+      - notifyhub
+
   jaeger:
     image: jaegertracing/all-in-one:1.62.0
     container_name: notifyhub-jaeger
