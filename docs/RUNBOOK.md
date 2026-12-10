@@ -1,6 +1,6 @@
 # NotifyHub - операционный runbook
 
-Практическое руководство для локального стенда. Команды выполняются из корня репозитория. Инфраструктура работает в Docker Compose, а `api`, `outbox` и `worker` запускаются отдельными процессами. CLI `cmd/replay` запускается по требованию и не является постоянно работающим сервисом.
+Практическое руководство для локального стенда. Команды выполняются из корня репозитория. `make up` поднимает полный compose-стек: PostgreSQL, RabbitMQ, MailHog, Jaeger, one-shot `migrate`, `api`, `outbox` и `worker`, и ждёт готовности сервисов. Локальный запуск через `go run ./cmd/...` остаётся альтернативой для разработки. CLI `cmd/replay` запускается по требованию и не является постоянно работающим сервисом.
 
 Порты: PostgreSQL `localhost:5433` (база и пользователь `notifyhub`), RabbitMQ AMQP `5672`, Management UI `15672`, Prometheus `15692`, API `8081`, метрики API `9191`, метрики outbox `9192`, метрики worker `9193`.
 
@@ -11,6 +11,15 @@ set -a; . ./.env; set +a
 ```
 
 ## 1. Быстрая диагностика
+
+### Сервисы compose
+
+```sh
+docker compose --env-file .env -f deploy/docker-compose.yml ps
+docker compose --env-file .env -f deploy/docker-compose.yml ps -a migrate
+```
+
+Ожидаются `healthy`: `notifyhub-postgres`, `notifyhub-rabbitmq`, `notifyhub-mailhog`, `notifyhub-jaeger`, `notifyhub-api`, `notifyhub-outbox` и `notifyhub-worker`. `notifyhub-migrate` - one-shot: завершается с кодом 0 и остаётся в состоянии exited.
 
 ### API
 
@@ -26,11 +35,13 @@ curl -fsS http://localhost:9191/metrics >/dev/null && echo api_metrics=ok
 ### Worker и outbox
 
 ```sh
+curl -fsS http://localhost:9192/healthz; echo
+curl -fsS http://localhost:9193/healthz; echo
 curl -fsS http://localhost:9193/metrics >/dev/null && echo worker_metrics=ok
 curl -fsS http://localhost:9192/metrics >/dev/null && echo outbox_metrics=ok
 ```
 
-У worker и outbox нет `/healthz`. Признак живого процесса - отвечающий metrics-порт и меняющиеся значения метрик. Если порт не отвечает, процесс не запущен или завершился.
+У worker и outbox есть `/healthz` на metrics-порту. В compose эти endpoint'ы используют healthcheck'и `/worker -healthcheck` и `/outbox -healthcheck`; проверка подтверждает, что жив процесс, но не проверяет RabbitMQ. Metrics mux отдаёт `/metrics` и `/healthz`. Если порт не отвечает, процесс не запущен или завершился.
 
 ### Зависимости и RabbitMQ
 
@@ -39,7 +50,7 @@ docker compose --env-file .env -f deploy/docker-compose.yml ps
 docker exec notifyhub-rabbitmq rabbitmq-diagnostics -q ping
 ```
 
-В compose входят `notifyhub-postgres`, `notifyhub-rabbitmq`, `notifyhub-mailhog` и `notifyhub-jaeger`. Webhook-приёмник `notifyhub-webhook-receiver` запускается только с профилем `demo`. Приложения в compose не входят, поэтому `ps` не показывает `api`, `outbox` и `worker`.
+Compose включает `notifyhub-postgres`, `notifyhub-rabbitmq`, `notifyhub-mailhog`, `notifyhub-jaeger`, one-shot `notifyhub-migrate` и app-сервисы `notifyhub-api`, `notifyhub-outbox`, `notifyhub-worker`. Webhook-приёмник `notifyhub-webhook-receiver` запускается только с профилем `demo`.
 
 Очереди:
 
@@ -62,13 +73,16 @@ curl -s -u "$RABBITMQ_USER:$RABBITMQ_PASSWORD" http://localhost:15692/metrics \
 ```sh
 curl -s http://localhost:9193/metrics | grep -E '^(delivery_attempts_total|retry_scheduled_total|dlq_total|worker_duplicate_total)(\{| )'
 curl -s http://localhost:9192/metrics | grep -E '^(outbox_pending|outbox_oldest_age_seconds|outbox_published_total)(\{| )'
+curl -s http://localhost:9193/metrics | grep '^broker_reconnects_total'
+curl -s http://localhost:9192/metrics | grep '^broker_reconnects_total'
 ```
 
 ### Чек-лист
 
+- [ ] `compose ps` показывает `healthy` для infra и app-сервисов, `migrate` завершился с кодом 0.
 - [ ] `/healthz` и `/readyz` отвечают `200`.
-- [ ] Метрики на `9191`, `9192` и `9193` отвечают.
-- [ ] `postgres`, `rabbitmq`, `mailhog` и `jaeger` в состоянии `healthy`.
+- [ ] `/healthz` и `/metrics` на `9191`, `9192` и `9193` отвечают.
+- [ ] `broker_reconnects_total` растёт только при переподключениях.
 - [ ] В `notify.*` нет устойчивого роста `messages_ready` или `messages_unacknowledged` без consumers.
 
 ## 2. DLQ
@@ -178,7 +192,13 @@ ORDER BY channel, status;
 
 ### Масштабирование worker
 
-Увеличьте `WORKER_CONCURRENCY` в `.env`, например с 8 до 16, и перезапустите worker:
+Увеличьте `WORKER_CONCURRENCY` в `.env`, например с 8 до 16, и пересоздайте worker:
+
+```sh
+docker compose --env-file .env -f deploy/docker-compose.yml up -d --build worker
+```
+
+Для локального запуска без compose:
 
 ```sh
 set -a; . ./.env; set +a
@@ -243,15 +263,21 @@ LIMIT 20;
 
 ### Что делать
 
-1. Проверьте RabbitMQ и логи outbox. Если брокер недоступен, см. раздел 5.
-2. Перезапустите relay, если процесс outbox завершился или завис:
+1. Проверьте RabbitMQ и логи outbox. Если брокер недоступен, см. раздел 5: outbox остаётся запущенным и переподключается сам.
+2. Если контейнер outbox не запущен или процесс завис, пересоздайте его:
+
+```sh
+docker compose --env-file .env -f deploy/docker-compose.yml up -d --build outbox
+```
+
+Для локального запуска без compose:
 
 ```sh
 set -a; . ./.env; set +a
 METRICS_ADDR=:9192 go run ./cmd/outbox
 ```
 
-3. Если брокер жив, а backlog большой, можно временно увеличить `OUTBOX_BATCH_SIZE` или запустить второй relay с другим `METRICS_ADDR`. Не удаляйте строки outbox и не выставляйте `published_at` вручную.
+3. Если брокер жив, а backlog большой, можно временно увеличить `OUTBOX_BATCH_SIZE` и пересоздать outbox или запустить второй relay с другим `METRICS_ADDR` вне compose. Не удаляйте строки outbox и не выставляйте `published_at` вручную.
 4. Если `claimed` завис и janitor не помогает, проверьте логи outbox и блокировки PostgreSQL. Не снимайте claim руками без понимания причины.
 
 ### Чек-лист
@@ -260,27 +286,31 @@ METRICS_ADDR=:9192 go run ./cmd/outbox
 - [ ] Зависших claim старше 5 минут нет.
 - [ ] `outbox_published_total{result="error"}` не растёт.
 - [ ] В `last_error` нет постоянной ошибки маршрута или прав.
-- [ ] После рестарта relay backlog уменьшается.
+- [ ] После восстановления связи или рестарта relay backlog уменьшается.
 
 ## 5. RabbitMQ недоступен
 
 ### Симптомы
 
 - API продолжает принимать запросы, а `/readyz` может отвечать `200`: он проверяет только PostgreSQL.
-- Outbox накапливает события, `outbox_pending` и `oldest_due_age_seconds` растут, в логах есть `outbox event publish failed` и ошибки подключения.
-- Worker завершается или не имеет consumers; `messages_ready` в `notify.delivery.*` растёт.
+- Outbox остаётся запущенным, накапливает события: `outbox_pending` и `outbox_oldest_age_seconds` растут, в логах есть `broker reconnect backoff` и ошибки публикации.
+- Worker остаётся запущенным, но во время обрыва не имеет consumers; `messages_ready` в `notify.delivery.*` растёт, в логах есть `broker reconnect backoff`.
 - Management UI `http://localhost:15672` не открывается, `rabbitmq-diagnostics -q ping` завершается ошибкой.
+- Healthcheck'и `api`, `outbox` и `worker` могут оставаться `healthy`: они проверяют HTTP или metrics-порт процесса, а не RabbitMQ.
 
 Проверка:
 
 ```sh
-docker compose --env-file .env -f deploy/docker-compose.yml ps rabbitmq
+docker compose --env-file .env -f deploy/docker-compose.yml ps
+docker compose --env-file .env -f deploy/docker-compose.yml logs --tail=100 outbox worker
 docker exec notifyhub-rabbitmq rabbitmq-diagnostics -q ping
+curl -fsS http://localhost:9192/healthz; echo
+curl -fsS http://localhost:9193/healthz; echo
 ```
 
 ### Почему данные не теряются
 
-Уведомление и событие outbox создаются в одной транзакции PostgreSQL. Событие остаётся в outbox до успешной публикации с publisher confirm. Worker подтверждает сообщение только после commit результата. Очереди quorum, сообщения persistent. При обрыве соединения unacked сообщения возвращаются в очередь. Потеря возможна только при потере базы или volume RabbitMQ; доставка at-least-once допускает дубли, но не молчаливую потерю.
+Уведомление и событие outbox создаются в одной транзакции PostgreSQL. Событие остаётся в outbox до успешной публикации с publisher confirm. Worker подтверждает сообщение только после commit результата. Очереди quorum, сообщения persistent. При обрыве соединения unacked сообщения возвращаются в очередь. `broker.Manager` переподключается с backoff 1s→30s и джиттером, заново объявляет топологию и перезапускает handler на новом соединении; publisher создаётся заново, старый закрывается. Неопубликованные строки outbox ждут в PostgreSQL, поэтому потеря возможна только при потере базы или volume RabbitMQ; доставка at-least-once допускает дубли, но не молчаливую потерю.
 
 ### Порядок восстановления
 
@@ -292,26 +322,29 @@ docker inspect --format '{{.State.Health.Status}}' notifyhub-rabbitmq
 docker exec notifyhub-rabbitmq rabbitmq-diagnostics -q ping
 ```
 
-2. Запустить или перезапустить outbox, чтобы он разобрал накопленный backlog:
+2. Не перезапускайте `outbox` и `worker`: они переподключаются сами, обычно в пределах 30s с джиттером. Проверьте, что процессы живы и переподключение произошло:
+
+```sh
+docker compose --env-file .env -f deploy/docker-compose.yml ps api outbox worker rabbitmq
+curl -s http://localhost:9193/metrics | grep '^broker_reconnects_total'
+curl -s http://localhost:9192/metrics | grep '^broker_reconnects_total'
+```
+
+Значение `broker_reconnects_total` должно увеличиться после восстановления; в логах появляется `broker connection established`. Ручной restart не требуется.
+
+3. Если процесс `outbox` или `worker` не был запущен (например, локальный запуск без compose), запустите каждый процесс в отдельном терминале:
 
 ```sh
 set -a; . ./.env; set +a
 METRICS_ADDR=:9192 go run ./cmd/outbox
 ```
 
-3. Запустить или перезапустить worker:
-
 ```sh
 set -a; . ./.env; set +a
 METRICS_ADDR=:9193 go run ./cmd/worker
 ```
 
-4. API перезапускать не обязательно, если он жив и PostgreSQL доступен. Если процесс API падал, запустите его:
-
-```sh
-set -a; . ./.env; set +a
-go run ./cmd/api
-```
+4. API перезапускать не обязательно, если он жив и PostgreSQL доступен.
 
 5. Проверить топологию и очереди:
 
@@ -320,15 +353,16 @@ docker exec notifyhub-rabbitmq rabbitmqctl -q list_queues name type messages mes
 docker exec notifyhub-rabbitmq rabbitmqctl -q list_bindings source_name destination_name routing_key | grep '^notify\.'
 ```
 
-После старта outbox и worker должны появиться очереди `notify.delivery.*`, `notify.retry.*` и `notify.dlq.*`, а на delivery-очередях - consumers. `outbox_pending` должен пойти вниз.
+После reconnect manager заново объявляет очереди `notify.delivery.*`, `notify.retry.*` и `notify.dlq.*`, а на delivery-очередях появляются consumers. `outbox_pending` должен пойти вниз.
 
 ### Чек-лист
 
 - [ ] RabbitMQ healthy, `rabbitmq-diagnostics -q ping` успешен.
-- [ ] Outbox запущен и публикует накопленные события.
-- [ ] Worker запущен, на `notify.delivery.*` есть consumers.
-- [ ] Топология и bindings на месте.
+- [ ] `api`, `outbox` и `worker` живы; `/healthz` на `8081`, `9192` и `9193` отвечает.
+- [ ] `broker_reconnects_total` увеличился, в логах есть `broker connection established`.
+- [ ] Очереди и bindings на месте, на `notify.delivery.*` есть consumers.
 - [ ] `outbox_pending` уменьшается, новые уведомления доходят.
+- [ ] Приложения не перезапускались вручную после возврата брокера.
 - [ ] Не выполнялись `make down-v`, purge очередей и удаление строк outbox.
 
 ## 6. Провайдер недоступен
@@ -398,14 +432,21 @@ LIMIT 20;
 
 ### Предусловия
 
-- Применена миграция `000005_replay_audit` с таблицей `replay_audit`:
+- Применена миграция `000005_replay_audit` с таблицей `replay_audit`. В compose её применяет one-shot сервис `migrate` при `make up`:
 
 ```sh
 make migrate-status
+docker compose --env-file .env -f deploy/docker-compose.yml ps -a migrate
 docker exec notifyhub-postgres psql -U notifyhub -d notifyhub -c '\d replay_audit'
 ```
 
-Если таблицы нет, примените миграции:
+Если таблицы нет, примените миграции. В compose перезапустите `migrate`, приложения перезапускать не нужно:
+
+```sh
+docker compose --env-file .env -f deploy/docker-compose.yml up -d migrate
+```
+
+Для локального запуска без compose:
 
 ```sh
 make migrate-up
@@ -483,3 +524,26 @@ LIMIT 20;
 - [ ] В `replay_audit` есть запись с `actor` вида `USER@hostname`.
 - [ ] DLQ уменьшилась, уведомление перешло в `pending`, затем в `delivered`.
 - [ ] Повторный replay не создал вторую доставку.
+
+## 8. Graceful shutdown и рестарт
+
+В compose задан `stop_grace_period: 20s`, `SHUTDOWN_TIMEOUT` по умолчанию 15s. `docker compose stop <service>` отправляет `SIGTERM` и ждёт завершения, `docker compose restart <service>` делает то же с последующим запуском.
+
+```sh
+docker compose --env-file .env -f deploy/docker-compose.yml stop worker
+docker compose --env-file .env -f deploy/docker-compose.yml start worker
+```
+
+- Worker отменяет consumers, ждёт завершения in-flight обработчиков и закрывает каналы. Неподтверждённые доставки возвращаются в очередь; ack после отменённого контекста не выполняется.
+- Outbox завершает текущую пачку, закрывает publisher и останавливает janitor. Неопубликованные строки остаются в PostgreSQL.
+- API останавливает gRPC через `GracefulStop` с таймаутом, затем HTTP и metrics, ждёт in-flight запросы и закрывает DB и gateway.
+- `make down` останавливает и удаляет контейнеры и сеть, сохраняя volumes. `make down-v` удаляет контейнеры, сеть и volumes, включая PostgreSQL и RabbitMQ.
+- `migrate` - one-shot: после применения схемы контейнер завершается. Перезапускать `api`, `outbox` и `worker` из-за миграции не нужно; повторный `docker compose ... up -d migrate` идемпотентен и пишет `no migrations to run`.
+
+### Чек-лист
+
+- [ ] После `stop` контейнер завершился в пределах `stop_grace_period`.
+- [ ] В логах worker нет ack после отмены контекста, unacked вернулись в очередь.
+- [ ] Outbox завершил текущую пачку, строки не потеряны.
+- [ ] API завершился без обрыва in-flight запросов.
+- [ ] Для полной очистки использован `make down-v`, для сохранения данных - `make down`.

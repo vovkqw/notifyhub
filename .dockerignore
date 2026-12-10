@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+!.env.example
+bin
+coverage.out
+*.test
+docs
+deploy
+bench
+scripts
+README.md
+.DS_Store

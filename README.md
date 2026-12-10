@@ -4,43 +4,15 @@
 
 ## Что уже есть
 
-Локальная инфраструктура в Docker Compose: PostgreSQL, RabbitMQ, MailHog и Jaeger. API создаёт пул соединений с PostgreSQL без проверки при старте. Публичный HTTP-сервер на `:8081` отдаёт REST gateway `/v1/*`, `GET /healthz` и `GET /readyz`; отдельный сервер на `:9191` отдаёт `/metrics`. gRPC-сервер на `:50051` предоставляет health-сервис и бизнес-сервисы.
+`make up` собирает и поднимает полный локальный стек в Docker Compose: PostgreSQL, RabbitMQ, MailHog, Jaeger, one-shot `migrate`, `api`, `outbox` и `worker`, и ждёт готовности сервисов. API создаёт пул соединений с PostgreSQL без проверки при старте. Публичный HTTP-сервер на `:8081` отдаёт REST gateway `/v1/*`, `GET /healthz` и `GET /readyz`; отдельный сервер на `:9191` отдаёт `/metrics` и `/healthz`. gRPC-сервер на `:50051` предоставляет health-сервис и бизнес-сервисы.
 
 REST gateway передаёт запросы в gRPC. Ошибки REST возвращаются как `application/problem+json` с полями `status`, `detail`, `reason` и `request_id`. В ответе есть `X-Request-ID`: значение берётся из запроса или генерируется. Rate limit для `/v1/*` - 100 rps, burst 200, in-memory на каждый инстанс: при нескольких инстансах лимит действует отдельно в каждом.
 
-`/readyz` проверяет только PostgreSQL запросом `SELECT 1` с таймаутом 500 мс и возвращает `503`, если база недоступна; RabbitMQ не проверяется. `/metrics` не смонтирован на публичном порту `:8081` и доступен только на `:9191`.
+`/readyz` проверяет только PostgreSQL запросом `SELECT 1` с таймаутом 500 мс и возвращает `503`, если база недоступна; RabbitMQ не проверяется. `/metrics` API не смонтирован на публичном порту `:8081` и доступен только на `:9191`.
 
 `POST /v1/notifications` реализован: создаёт email- или webhook-уведомление и возвращает `202 Accepted` с идентификатором. `GET /v1/notifications/{id}` возвращает уведомление и историю попыток по возрастанию `attempt_no`, `GET /v1/notifications` - страницу списка с фильтрами по статусу и каналу, `POST /v1/notifications/{id}/cancel` отменяет уведомление, которое ещё не доставлено. Методы управления webhook-endpoint'ами реализованы: `POST /v1/webhook-endpoints` создаёт endpoint и один раз возвращает секрет, `GET /v1/webhook-endpoints` возвращает список без секретов, `POST /v1/webhook-endpoints/{id}/disable` выключает endpoint.
 
 При `APP_ENV=dev` и `GRPC_REFLECTION=true` на gRPC-сервере включён reflection.
-
-`make up` поднимает только инфраструктуру. Приложение запускается отдельно и читает переменные из окружения; `.env` автоматически не загружается:
-
-```sh
-cp .env.example .env
-set -a; . ./.env; set +a
-go run ./cmd/api
-```
-
-HTTP слушает `:8081`, gRPC - `:50051`, метрики - `:9191`. Переменные в `.env.example` предназначены только для локальной разработки.
-
-Отдельный процесс relay публикует outbox в RabbitMQ:
-
-```sh
-set -a; . ./.env; set +a
-METRICS_ADDR=:9192 go run ./cmd/outbox
-```
-
-При запуске рядом с API задайте outbox другой `METRICS_ADDR`, чтобы не конфликтовать за порт. `SIGTERM` завершает relay после текущей пачки; janitor раз в минуту очищает зависшие claim и устаревшие записи.
-
-Отдельный процесс worker забирает доставки из очередей email и webhook:
-
-```sh
-set -a; . ./.env; set +a
-METRICS_ADDR=:9193 go run ./cmd/worker
-```
-
-`WORKER_CONCURRENCY` задаёт число независимых потребителей на каждый канал. `RETRY_DELAYS` задаёт задержки повторов, по умолчанию `5s,30s,2m,10m`; максимум попыток - число задержек плюс одна, по умолчанию 5. Временные ошибки публикуются в TTL-очереди `notify.retry.*` и затем возвращаются в `notify.delivery.*`, постоянные ошибки и исчерпание попыток - в DLQ `notify.dlq.*`. Временная ошибка до исчерпания попыток переводит уведомление в `retrying`, постоянная - в `failed`, исчерпание попыток - в `dead`. Горячего requeue нет: `SaveResult` и статус фиксируются до публикации retry/DLQ, ack - после неё. `SIGTERM` прекращает приём новых доставок; неподтверждённые сообщения возвращаются в очередь после закрытия каналов потребителей.
 
 ## Replay из DLQ
 
@@ -76,10 +48,76 @@ Go 1.27, Docker Desktop с Docker Compose, GNU make.
 cp .env.example .env
 make up
 make ps
-make migrate-up
 ```
 
-`make up` ждёт, пока все четыре контейнера станут healthy. `make ps` показывает статус.
+`make up` выполняет `docker compose --env-file .env -f deploy/docker-compose.yml up -d --build --wait`: собирает образы, поднимает инфраструктуру, one-shot `migrate`, `api`, `outbox` и `worker`, затем ждёт готовности сервисов. Тот же запуск без make:
+
+```sh
+docker compose --env-file .env -f deploy/docker-compose.yml up -d --build --wait
+```
+
+Команда без `--build --wait` тоже запускает тот же стек; эти флаги добавляют пересборку и ожидание healthy. `make ps` показывает статус. `migrate` завершается с кодом 0, `api`, `outbox` и `worker` должны быть healthy. API доступен на `http://localhost:8081`.
+
+### Локальный запуск без compose
+
+Альтернатива для разработки: инфраструктура в compose, процессы через `go run`. Если полный стек уже запущен, сначала выполните `make down`, чтобы освободить порты. `.env` автоматически не загружается; в нём указаны локальные адреса `localhost` для запуска вне compose.
+
+```sh
+cp .env.example .env
+docker compose --env-file .env -f deploy/docker-compose.yml up -d postgres rabbitmq mailhog jaeger
+set -a; . ./.env; set +a
+go run ./cmd/api
+```
+
+HTTP слушает `:8081`, gRPC - `:50051`, метрики - `:9191`. Переменные в `.env.example` предназначены только для локальной разработки.
+
+Отдельный процесс relay публикует outbox в RabbitMQ:
+
+```sh
+set -a; . ./.env; set +a
+METRICS_ADDR=:9192 go run ./cmd/outbox
+```
+
+При запуске рядом с API задайте outbox другой `METRICS_ADDR`, чтобы не конфликтовать за порт. `SIGTERM` завершает relay после текущей пачки; janitor раз в минуту очищает зависшие claim и устаревшие записи.
+
+Отдельный процесс worker забирает доставки из очередей email и webhook:
+
+```sh
+set -a; . ./.env; set +a
+METRICS_ADDR=:9193 go run ./cmd/worker
+```
+
+`WORKER_CONCURRENCY` задаёт число независимых потребителей на каждый канал. `RETRY_DELAYS` задаёт задержки повторов, по умолчанию `5s,30s,2m,10m`; максимум попыток - число задержек плюс одна, по умолчанию 5. Временные ошибки публикуются в TTL-очереди `notify.retry.*` и затем возвращаются в `notify.delivery.*`, постоянные ошибки и исчерпание попыток - в DLQ `notify.dlq.*`. Временная ошибка до исчерпания попыток переводит уведомление в `retrying`, постоянная - в `failed`, исчерпание попыток - в `dead`. Горячего requeue нет: `SaveResult` и статус фиксируются до публикации retry/DLQ, ack - после неё. `SIGTERM` прекращает приём новых доставок; неподтверждённые сообщения возвращаются в очередь после закрытия каналов потребителей.
+
+### Docker-образы
+
+Корневой `Dockerfile` содержит targets `api`, `outbox`, `worker`, `migrate` и `replay`. Runtime-стадии - distroless static nonroot (UID 65532), без shell. Бинарники статические (`CGO_ENABLED=0`), собраны с `-s -w`; в образы `api`, `outbox`, `worker` и `replay` скопированы CA-сертификаты. Linux-бинарники занимают около 9.5-26 MB.
+
+`.dockerignore` исключает `.env` и другие секреты, `bin`, `docs`, `deploy`, `bench`, `scripts` и `README.md`.
+
+### Compose: сервисы, порты и healthchecks
+
+Compose включает `postgres`, `rabbitmq`, `mailhog`, `jaeger`, one-shot `migrate`, `api`, `outbox` и `worker`; `webhook-receiver` запускается только с профилем `demo`.
+
+Внутри сети compose переопределяет адреса: `DATABASE_URL` указывает на `postgres:5432`, `RABBITMQ_URL` - на `rabbitmq:5672`, `SMTP_ADDR` - на `mailhog:1025`, OTLP - на `jaeger:4317`. В `.env` остаются локальные host-адреса для запуска без compose.
+
+Опубликованы порты API HTTP `8081`, gRPC `50051`, метрик API `9191`, outbox `9192` и worker `9193`.
+
+Healthcheck'и используют бинарные флаги: `/api -healthcheck` проверяет `HTTP_ADDR` и `/healthz`; `/outbox -healthcheck` и `/worker -healthcheck` проверяют `METRICS_ADDR` и `/healthz`. Metrics mux отдаёт `/metrics` и `/healthz`. Для контейнеров задан `stop_grace_period: 20s`, `SHUTDOWN_TIMEOUT` по умолчанию 15s.
+
+Миграции выполняет one-shot сервис `migrate`, в entrypoint приложений их нет. Повторный `make up` или `docker compose ... up -d migrate` идемпотентен: goose видит применённую схему и пишет `no migrations to run`. Схема применяется один раз, перезапускать приложения из-за миграции не нужно.
+
+## Переподключение и shutdown
+
+`internal/broker/reconnect.go` содержит `Manager`, который владеет dial, заново объявляет топологию на каждом соединении, запускает per-connection handler и следит за `NotifyClose`. Backoff растёт с 1s до 30s с джиттером, после восстановления связи handler запускается снова.
+
+- Worker handler на каждое соединение создаёт publisher и `WORKER_CONCURRENCY` consumers на канал; outbox handler создаёт publisher и relay. Janitor продолжает работу во время обрыва связи.
+- Publisher существует в рамках соединения: при потере связи старый publisher и channel закрываются, после reconnect создаётся новый.
+- Неопубликованные строки outbox остаются в PostgreSQL и публикуются после reconnect. Неподтверждённые доставки остаются в очередях или возвращаются в них.
+- API по `SIGTERM` останавливает gRPC через `GracefulStop` с таймаутом, затем HTTP и metrics, ждёт in-flight запросы и закрывает DB и gateway.
+- Worker по `SIGTERM` отменяет consumers, ждёт завершения, закрывает каналы; unacked доставки возвращаются в очередь. Ack после отменённого контекста не выполняется.
+- Outbox по `SIGTERM` завершает текущую пачку, закрывает publisher и останавливает janitor. Строки outbox не теряются.
+- Метрика `broker_reconnects_total` считает успешные переподключения.
 
 ## Порты
 
@@ -95,8 +133,12 @@ make migrate-up
 | OTLP gRPC | `localhost:4317` |
 | OTLP HTTP | `localhost:4318` |
 | API (HTTP) | `http://localhost:8081`, REST `/v1/*`, `GET /healthz`, `GET /readyz` |
-| API metrics | `http://localhost:9191/metrics` |
+| API metrics | `http://localhost:9191/metrics`, `GET /healthz` |
+| Outbox metrics | `http://localhost:9192/metrics`, `GET /healthz` |
+| Worker metrics | `http://localhost:9193/metrics`, `GET /healthz` |
 | gRPC | `localhost:50051` |
+
+Порты `8081`, `50051`, `9191`, `9192` и `9193` публикуют app-сервисы compose.
 
 ## Проверка HTTP
 
@@ -104,9 +146,11 @@ make migrate-up
 curl -i http://localhost:8081/healthz
 curl -i http://localhost:8081/readyz
 curl -s http://localhost:9191/metrics
+curl -fsS http://localhost:9192/healthz
+curl -fsS http://localhost:9193/healthz
 ```
 
-`/healthz` возвращает `200`, пока процесс жив. `/readyz` возвращает `200` при доступной PostgreSQL и `503` при ошибке подключения к ней. Метрики отдаются только на `:9191`.
+`/healthz` возвращает `200`, пока процесс жив. `/readyz` возвращает `200` при доступной PostgreSQL и `503` при ошибке подключения к ней. Метрики API отдаются только на `:9191`, outbox - на `:9192`, worker - на `:9193`; на этих же портах доступен `/healthz`.
 
 ## Создание уведомления
 
@@ -205,7 +249,9 @@ make migrate-status
 make migrate-version
 ```
 
-Миграции встроены в `cmd/migrate`; `DATABASE_URL` берётся из `.env`. `make migrate-down` откатывает все миграции. Повторный `make migrate-up` не падает.
+В compose миграции применяет one-shot сервис `migrate` при `make up`; в entrypoint приложений миграций нет. Повторный `make up` или `docker compose --env-file .env -f deploy/docker-compose.yml up -d migrate` идемпотентен: goose пишет `no migrations to run`, схема остаётся применённой один раз. Перезапускать `api`, `outbox` и `worker` из-за миграции не нужно.
+
+Для локального запуска миграции встроены в `cmd/migrate`; `DATABASE_URL` берётся из `.env`. `make migrate-down` откатывает все миграции. Повторный `make migrate-up` не падает.
 
 ## Остановка
 
@@ -214,6 +260,6 @@ make down
 make down-v
 ```
 
-`make down` останавливает контейнеры и сохраняет данные. `make down-v` удаляет контейнеры и volume. `make down -v` не работает: GNU make перехватывает `-v` как свой флаг; используйте `make down-v`.
+`make down` останавливает и удаляет контейнеры и сеть, сохраняя volumes с данными. `make down-v` удаляет контейнеры, сеть и volumes. `make down -v` не работает: GNU make перехватывает `-v` как свой флаг; используйте `make down-v`.
 
 `make sqlc` генерирует typed-запросы из `internal/store/queries`, `make proto` проверяет proto-контракты и генерирует код в `gen`. Документация: [SPEC.md](docs/SPEC.md), [DECISIONS.md](docs/DECISIONS.md), [RUNBOOK.md](docs/RUNBOOK.md), [QUEUES.md](docs/QUEUES.md), [EMAIL.md](docs/EMAIL.md), [WEBHOOK.md](docs/WEBHOOK.md).

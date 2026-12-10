@@ -189,9 +189,11 @@ Janitor запускается раз в минуту под `pg_try_advisory_xa
 | `outbox_oldest_age_seconds` | - | Возраст самой старой готовой к публикации строки |
 | `outbox_published_total` | `result` | Публикации: `success`, `error` |
 
-## Декларация
+## Декларация и переподключение
 
-Сервисы вызывают один builder с одинаковым `RETRY_DELAYS` и идемпотентно объявляют exchanges, queues и bindings при старте. Повторная декларация с теми же аргументами завершается успешно.
+Сервисы вызывают один builder с одинаковым `RETRY_DELAYS` и идемпотентно объявляют exchanges, queues и bindings при старте и после каждого переподключения. Повторная декларация с теми же аргументами завершается успешно.
+
+Подключением управляет `broker.Manager`. На каждом новом соединении manager заново объявляет топологию, затем запускает per-connection handler: worker создаёт publisher и N consumers, outbox - publisher и relay. Backoff после потери связи растёт с 1s до 30s с джиттером 50-100%, метрика `broker_reconnects_total` считает успешные переподключения. Publisher живёт в рамках соединения: при обрыве старый channel закрывается, после reconnect создаётся новый. Сообщения публикуются с `delivery_mode=2` (persistent); неопубликованные события остаются в outbox, а unacked доставки возвращаются в очередь.
 
 Если exchange или queue уже существует с другими аргументами, RabbitMQ возвращает `PRECONDITION_FAILED` и закрывает channel. При изменении аргументов нужно менять имя exchange или queue либо версионировать его.
 

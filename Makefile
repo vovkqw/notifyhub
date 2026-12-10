@@ -63,7 +63,7 @@ replay: ## Запустить replay сообщений из DLQ
 	@set -a; . ./.env; set +a; $(GO) run ./cmd/replay $(ARGS)
 
 up: ## Поднять локальный стек
-	$(COMPOSE) up -d --wait
+	$(COMPOSE) up -d --build --wait
 
 down: ## Остановить локальный стек
 	$(COMPOSE) down

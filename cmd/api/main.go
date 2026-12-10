@@ -20,6 +20,7 @@ import (
 	"github.com/vovkqw/notifyhub/internal/api"
 	"github.com/vovkqw/notifyhub/internal/api/gateway"
 	"github.com/vovkqw/notifyhub/internal/config"
+	"github.com/vovkqw/notifyhub/internal/healthcheck"
 	"github.com/vovkqw/notifyhub/internal/notification"
 	"github.com/vovkqw/notifyhub/internal/observability"
 	"github.com/vovkqw/notifyhub/internal/storage/postgres"
@@ -29,6 +30,14 @@ import (
 )
 
 func main() {
+	if handled, err := healthcheck.MaybeRun(os.Args[1:], "HTTP_ADDR", "/healthz"); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -106,7 +115,7 @@ func run() error {
 
 	metricsSrv := &http.Server{
 		Addr:              cfg.MetricsAddr,
-		Handler:           gateway.MetricsHandler(),
+		Handler:           healthcheck.WithMetrics(gateway.MetricsHandler()),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,

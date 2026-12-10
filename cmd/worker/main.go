@@ -15,9 +15,11 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/vovkqw/notifyhub/internal/broker"
 	"github.com/vovkqw/notifyhub/internal/config"
+	"github.com/vovkqw/notifyhub/internal/healthcheck"
 	"github.com/vovkqw/notifyhub/internal/notification"
 	"github.com/vovkqw/notifyhub/internal/observability"
 	"github.com/vovkqw/notifyhub/internal/provider/email"
@@ -35,6 +37,14 @@ type consumerTask struct {
 }
 
 func main() {
+	if handled, err := healthcheck.MaybeRun(os.Args[1:], "METRICS_ADDR", "/healthz"); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -70,26 +80,6 @@ func run() error {
 
 	repository := postgres.NewWorkerRepository(pool, store.NewStore(pool))
 
-	conn, err := broker.Dial(cfg.RabbitMQURL)
-	if err != nil {
-		return fmt.Errorf("dial rabbitmq: %w", err)
-	}
-	defer func() {
-		_ = conn.Close()
-	}()
-
-	if err := declareTopology(conn, cfg.RetryDelays); err != nil {
-		return err
-	}
-
-	publisher, err := broker.NewPublisher(conn)
-	if err != nil {
-		return fmt.Errorf("create broker publisher: %w", err)
-	}
-	defer func() {
-		_ = publisher.Close()
-	}()
-
 	emailSender, err := email.NewSender(email.Config{
 		Addr:    cfg.SMTPAddr,
 		From:    cfg.SMTPFrom,
@@ -110,32 +100,129 @@ func run() error {
 		return fmt.Errorf("create webhook sender: %w", err)
 	}
 
-	service, err := worker.NewService(repository, emailSender, webhookSender, publisher, worker.Config{
-		DeliveryTimeout:  cfg.DeliveryTimeout,
-		RetryDelays:      cfg.RetryDelays,
-		WebhookSecretKey: cfg.WebhookSecretKey,
-		Logger:           logger,
+	manager, err := broker.NewManager(broker.ManagerConfig{
+		URL:                cfg.RabbitMQURL,
+		RetryDelays:        cfg.RetryDelays,
+		Logger:             logger,
+		HandlerStopTimeout: cfg.ShutdownTimeout,
 	})
 	if err != nil {
-		return fmt.Errorf("create worker service: %w", err)
+		return fmt.Errorf("create broker manager: %w", err)
 	}
 
 	metricsSrv := &http.Server{
 		Addr:              cfg.MetricsAddr,
-		Handler:           promhttp.Handler(),
+		Handler:           healthcheck.WithMetrics(promhttp.Handler()),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
-	runCtx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
+	handler := newConnectionHandler(repository, emailSender, webhookSender, cfg, logger)
 
+	g, gctx := errgroup.WithContext(ctx)
+
+	g.Go(func() error {
+		return manager.Run(gctx, handler)
+	})
+
+	g.Go(func() error {
+		if serveErr := metricsSrv.ListenAndServe(); serveErr != nil &&
+			!errors.Is(serveErr, http.ErrServerClosed) {
+			return fmt.Errorf("serve metrics: %w", serveErr)
+		}
+		return nil
+	})
+
+	g.Go(func() error {
+		<-gctx.Done()
+
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		defer cancel()
+
+		if shutdownErr := metricsSrv.Shutdown(shutdownCtx); shutdownErr != nil {
+			logger.Error("shutdown metrics server", "error", shutdownErr)
+			if closeErr := metricsSrv.Close(); closeErr != nil {
+				logger.Error("close metrics server", "error", closeErr)
+			}
+			return fmt.Errorf("shutdown metrics server: %w", shutdownErr)
+		}
+		return nil
+	})
+
+	logger.Info(
+		"worker started",
+		"concurrency", cfg.WorkerConcurrency,
+		"prefetch_per_consumer", 1,
+		"metrics_addr", cfg.MetricsAddr,
+	)
+
+	if err := g.Wait(); err != nil {
+		logger.Error("worker failed", "error", err)
+		return err
+	}
+
+	logger.Info("worker stopped")
+
+	return nil
+}
+
+// newConnectionHandler собирает обработчик одного соединения с брокером.
+// Менеджер переподключения вызывает его после каждого установления соединения.
+func newConnectionHandler(
+	repository worker.Repository,
+	emailSender worker.EmailSender,
+	webhookSender worker.WebhookSender,
+	cfg config.Config,
+	logger *slog.Logger,
+) broker.ConnectionHandler {
+	return func(ctx context.Context, conn *broker.Connection) error {
+		publisher, err := broker.NewPublisher(conn)
+		if err != nil {
+			return fmt.Errorf("create broker publisher: %w", err)
+		}
+		defer func() {
+			if closeErr := publisher.Close(); closeErr != nil {
+				logger.Error("close broker publisher", "error", closeErr)
+			}
+		}()
+
+		service, err := worker.NewService(
+			repository,
+			emailSender,
+			webhookSender,
+			publisher,
+			worker.Config{
+				DeliveryTimeout:  cfg.DeliveryTimeout,
+				RetryDelays:      cfg.RetryDelays,
+				WebhookSecretKey: cfg.WebhookSecretKey,
+				Logger:           logger,
+			},
+		)
+		if err != nil {
+			return fmt.Errorf("create worker service: %w", err)
+		}
+
+		return runConsumers(ctx, conn, service, cfg, logger)
+	}
+}
+
+// runConsumers запускает потребителей и работает до отмены ctx или ошибки.
+func runConsumers(
+	ctx context.Context,
+	conn *broker.Connection,
+	service *worker.Service,
+	cfg config.Config,
+	logger *slog.Logger,
+) error {
 	channels := []notification.Channel{
 		notification.ChannelEmail,
 		notification.ChannelWebhook,
 	}
+
+	consumerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	// На каждый канал запускаем N независимых потребителей.
 	// У каждого свой канал RabbitMQ и prefetch=1, поэтому суммарно
@@ -160,92 +247,48 @@ func run() error {
 		}
 	}
 
-	errCh := make(chan error, len(tasks)+1)
+	results := make(chan error, len(tasks))
 
 	var workers sync.WaitGroup
 	for _, task := range tasks {
 		workers.Add(1)
 		go func(task consumerTask) {
 			defer workers.Done()
-			defer func() {
-				if closeErr := task.consumer.Close(); closeErr != nil {
-					logger.Error("close consumer", "queue", task.queue, "error", closeErr)
-				}
-			}()
 
-			if runErr := task.consumer.Run(runCtx); runErr != nil &&
-				!errors.Is(runErr, context.Canceled) &&
-				!errors.Is(runErr, broker.ErrConsumerClosed) {
-				errCh <- fmt.Errorf("run consumer %s: %w", task.queue, runErr)
+			runErr := task.consumer.Run(consumerCtx)
+			if closeErr := task.consumer.Close(); closeErr != nil {
+				logger.Error("close consumer", "queue", task.queue, "error", closeErr)
 			}
+
+			if isConsumerStop(runErr) {
+				results <- nil
+				return
+			}
+			results <- fmt.Errorf("run consumer %s: %w", task.queue, runErr)
 		}(task)
 	}
 
-	go func() {
-		if serveErr := metricsSrv.ListenAndServe(); serveErr != nil &&
-			!errors.Is(serveErr, http.ErrServerClosed) {
-			errCh <- fmt.Errorf("serve metrics: %w", serveErr)
-		}
-	}()
-
-	logger.Info(
-		"worker started",
-		"concurrency", cfg.WorkerConcurrency,
-		"prefetch_per_consumer", 1,
-		"metrics_addr", cfg.MetricsAddr,
-	)
-
 	var runErr error
-
 	select {
-	case runErr = <-errCh:
-		logger.Error("worker component failed", "error", runErr)
-		cancelRun()
+	case runErr = <-results:
+		cancel()
 	case <-ctx.Done():
-		logger.Info("shutdown signal received")
-		cancelRun()
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-	defer cancel()
+	workers.Wait()
 
-	workersDone := make(chan struct{})
-	go func() {
-		workers.Wait()
-		close(workersDone)
-	}()
-
-	select {
-	case <-workersDone:
-	case <-shutdownCtx.Done():
-		logger.Warn("worker shutdown timed out")
+	if ctx.Err() != nil {
+		return nil
 	}
 
-	if err := publisher.Close(); err != nil {
-		logger.Error("close broker publisher", "error", err)
-	}
-	if err := conn.Close(); err != nil {
-		logger.Error("close rabbitmq connection", "error", err)
-	}
-	if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
-		logger.Error("shutdown metrics server", "error", err)
-		if closeErr := metricsSrv.Close(); closeErr != nil {
-			logger.Error("close metrics server", "error", closeErr)
-		}
-		if runErr == nil {
-			runErr = fmt.Errorf("shutdown metrics server: %w", err)
-		}
-	}
+	return runErr
+}
 
-	pool.Close()
-
-	if runErr != nil {
-		return runErr
-	}
-
-	logger.Info("worker stopped")
-
-	return nil
+// isConsumerStop сообщает, что потребитель завершился штатно.
+func isConsumerStop(err error) bool {
+	return err == nil ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, broker.ErrConsumerClosed)
 }
 
 // closeConsumers закрывает потребителей, созданных до ошибки запуска.
@@ -255,28 +298,4 @@ func closeConsumers(tasks []consumerTask, logger *slog.Logger) {
 			logger.Error("close consumer", "queue", task.queue, "error", err)
 		}
 	}
-}
-
-// declareTopology объявляет exchanges, очереди и bindings на отдельном канале.
-func declareTopology(conn *broker.Connection, delays []time.Duration) error {
-	topology, err := broker.BuildTopology(delays)
-	if err != nil {
-		return fmt.Errorf("build broker topology: %w", err)
-	}
-
-	channel, err := conn.Channel()
-	if err != nil {
-		return fmt.Errorf("open topology channel: %w", err)
-	}
-
-	declareErr := topology.Declare(channel)
-	closeErr := channel.Close()
-	if declareErr != nil {
-		return fmt.Errorf("declare broker topology: %w", declareErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("close topology channel: %w", closeErr)
-	}
-
-	return nil
 }
