@@ -99,6 +99,13 @@ func run() error {
 		return fmt.Errorf("create outbox janitor: %w", err)
 	}
 
+	statsReporter, err := outbox.NewStatsReporter(repository, metrics, outbox.StatsReporterConfig{
+		Logger: logger,
+	})
+	if err != nil {
+		return fmt.Errorf("create outbox stats reporter: %w", err)
+	}
+
 	metricsSrv := &http.Server{
 		Addr:              cfg.MetricsAddr,
 		Handler:           healthcheck.WithMetrics(metrics.Handler()),
@@ -156,11 +163,18 @@ func run() error {
 		return nil
 	})
 
-	// Janitor не зависит от соединения с брокером и продолжает работу
-	// во время переподключений.
+	// Janitor и reporter не зависят от соединения с брокером и продолжают
+	// работу во время переподключений.
 	group.Go(func() error {
 		if runErr := janitor.Run(gctx); runErr != nil {
 			return fmt.Errorf("run outbox janitor: %w", runErr)
+		}
+		return nil
+	})
+
+	group.Go(func() error {
+		if runErr := statsReporter.Run(gctx); runErr != nil {
+			return fmt.Errorf("run outbox stats reporter: %w", runErr)
 		}
 		return nil
 	})

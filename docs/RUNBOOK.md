@@ -1,8 +1,8 @@
 # NotifyHub - операционный runbook
 
-Практическое руководство для локального стенда. Команды выполняются из корня репозитория. `make up` поднимает полный compose-стек: PostgreSQL, RabbitMQ, MailHog, Jaeger, Prometheus, one-shot `migrate`, `api`, `outbox` и `worker`, и ждёт готовности сервисов. Локальный запуск через `go run ./cmd/...` остаётся альтернативой для разработки. CLI `cmd/replay` запускается по требованию и не является постоянно работающим сервисом.
+Практическое руководство для локального стенда. Команды выполняются из корня репозитория. `make up` поднимает полный compose-стек: PostgreSQL, RabbitMQ, MailHog, Jaeger, Prometheus, Grafana, one-shot `migrate`, `api`, `outbox` и `worker`, и ждёт готовности сервисов. Локальный запуск через `go run ./cmd/...` остаётся альтернативой для разработки. CLI `cmd/replay` запускается по требованию и не является постоянно работающим сервисом.
 
-Порты: PostgreSQL `localhost:5433` (база и пользователь `notifyhub`), RabbitMQ AMQP `5672`, Management UI `15672`, RabbitMQ metrics `15692`, Prometheus `9090`, API `8081`, метрики API `9191`, метрики outbox `9192`, метрики worker `9193`, Jaeger UI `16686`, OTLP gRPC `4317`.
+Порты: PostgreSQL `localhost:5433` (база и пользователь `notifyhub`), RabbitMQ AMQP `5672`, Management UI `15672`, RabbitMQ metrics `15692`, Prometheus `9090`, Grafana `3000`, API `8081`, метрики API `9191`, метрики outbox `9192`, метрики worker `9193`, Jaeger UI `16686`, OTLP gRPC `4317`.
 
 Перед командами, которым нужны переменные:
 
@@ -19,7 +19,7 @@ docker compose --env-file .env -f deploy/docker-compose.yml ps
 docker compose --env-file .env -f deploy/docker-compose.yml ps -a migrate
 ```
 
-Ожидаются `healthy`: `notifyhub-postgres`, `notifyhub-rabbitmq`, `notifyhub-mailhog`, `notifyhub-jaeger`, `notifyhub-api`, `notifyhub-outbox` и `notifyhub-worker`. `notifyhub-migrate` - one-shot: завершается с кодом 0 и остаётся в состоянии exited.
+Ожидаются `healthy`: `notifyhub-postgres`, `notifyhub-rabbitmq`, `notifyhub-mailhog`, `notifyhub-jaeger`, `notifyhub-prometheus`, `notifyhub-grafana`, `notifyhub-api`, `notifyhub-outbox` и `notifyhub-worker`. `notifyhub-migrate` - one-shot: завершается с кодом 0 и остаётся в состоянии exited.
 
 ### API
 
@@ -50,7 +50,7 @@ docker compose --env-file .env -f deploy/docker-compose.yml ps
 docker exec notifyhub-rabbitmq rabbitmq-diagnostics -q ping
 ```
 
-Compose включает `notifyhub-postgres`, `notifyhub-rabbitmq`, `notifyhub-mailhog`, `notifyhub-jaeger`, one-shot `notifyhub-migrate` и app-сервисы `notifyhub-api`, `notifyhub-outbox`, `notifyhub-worker`. Webhook-приёмник `notifyhub-webhook-receiver` запускается только с профилем `demo`.
+Compose включает `notifyhub-postgres`, `notifyhub-rabbitmq`, `notifyhub-mailhog`, `notifyhub-jaeger`, `notifyhub-prometheus`, `notifyhub-grafana`, one-shot `notifyhub-migrate` и app-сервисы `notifyhub-api`, `notifyhub-outbox`, `notifyhub-worker`. Webhook-приёмник `notifyhub-webhook-receiver` запускается только с профилем `demo`.
 
 Очереди:
 
@@ -65,7 +65,7 @@ curl -s http://localhost:15692/metrics \
   | grep -E '^rabbitmq_(queue_messages_ready|queue_messages_unacked|queue_consumers|connections)'
 ```
 
-В RabbitMQ 4.1 unacked называется `rabbitmq_queue_messages_unacked`. Текущий `deploy/rabbitmq/rabbitmq.conf` не включает per-object metrics, поэтому значения здесь агрегированы; разбивку по очередям смотрите через `rabbitmqctl` или Management API. Endpoint plugin не требует аутентификации.
+В RabbitMQ 4.1 unacked называется `rabbitmq_queue_messages_unacked`. В `deploy/rabbitmq/rabbitmq.conf` включены per-object metrics, поэтому queue-серии содержат label `queue`; для сводки агрегируйте их через `sum`/`max`. Endpoint plugin не требует аутентификации.
 
 ### Метрики приложений
 
@@ -78,17 +78,17 @@ curl -s http://localhost:9192/metrics | grep '^notifyhub_broker_reconnects_total
 
 `api`, `outbox` и `worker` собирают один центральный `Metrics` с приватным `prometheus.Registry`; `metrics.Handler()` использует `promhttp.HandlerFor`. Go- и process-коллекторы включены, глобальный `prometheus.DefaultRegisterer` не используется.
 
-Gauge outbox обновляются после пачки, но не чаще раза в 5 секунд: SQL со статистикой троттлится, поэтому значения могут отставать от БД до 5 секунд. `notifyhub_outbox_pending` включает claimed и ещё не наступившие по `available_at` события, `notifyhub_outbox_oldest_age_seconds` считается только по готовым.
+Gauge outbox обновляет отдельный reporter раз в 5 секунд независимо от relay и соединения с RabbitMQ; relay дополнительно обновляет их после пачки. Поэтому значения могут отставать от БД до 5 секунд, но не замирают при переподключении. `notifyhub_outbox_pending` включает claimed и ещё не наступившие по `available_at` события, `notifyhub_outbox_oldest_age_seconds` считается только по готовым.
 
 `notifyhub_worker_in_flight{channel}` увеличивается перед обработкой доставки и уменьшается после неё в `cmd/worker`; это число одновременно обрабатываемых сообщений, а не размер очереди.
 
-`api`, `outbox` и `worker` собирают один и тот же центральный реестр, поэтому скалярные gauge видны во всех этих процессах. Для outbox gauge используйте `job="outbox"`, для in-flight - `job="worker"`. Серии `CounterVec` появляются только после первого использования: пустая выборка сразу после старта ожидаема.
+`api`, `outbox` и `worker` собирают один и тот же центральный реестр, поэтому скалярные gauge видны во всех этих процессах. Для outbox gauge используйте `job="notifyhub-outbox"`, для in-flight - `job="notifyhub-worker"`. Серии `CounterVec` появляются только после первого использования: пустая выборка сразу после старта ожидаема.
 
 ### Prometheus
 
-Compose запускает `prom/prometheus:v3.5.0` с конфигом `deploy/prometheus/prometheus.yml`. Prometheus доступен на `http://localhost:9090`, скрейпит приложения и RabbitMQ каждые 15 секунд и хранит данные в `prom_data`. Jobs: `prometheus`, `api`, `outbox`, `worker`, `rabbitmq`.
+Compose запускает `prom/prometheus:v3.5.0` с конфигом `deploy/prometheus/prometheus.yml` и правилами `deploy/prometheus/alerts.yml`. Prometheus доступен на `http://localhost:9090`, скрейпит приложения и RabbitMQ каждые 5 секунд, вычисляет правила каждые 10 секунд и хранит данные 7 дней в `prom_data`. Jobs: `prometheus`, `notifyhub-api`, `notifyhub-outbox`, `notifyhub-worker` и `rabbitmq`.
 
-Поток метрик: процесс создаёт `Metrics` и приватный реестр -> `promhttp` отдаёт его на `/metrics` порта `9191`, `9192` или `9193` -> Prometheus скрейпит `api:9191`, `outbox:9192`, `worker:9193` -> данные попадают в `prom_data`. RabbitMQ plugin отдаёт свои метрики на `rabbitmq:15692`, их забирает job `rabbitmq`. `cmd/replay` создаёт `notifyhub_replay_total`, но это one-shot CLI без HTTP-сервера, поэтому Prometheus его не скрейпит.
+Поток метрик: процесс создаёт `Metrics` и приватный реестр -> `promhttp` отдаёт его на `/metrics` порта `9091`, `9092` или `9093` внутри контейнера -> на хосте это `9191`, `9192` и `9193` -> Prometheus скрейпит `api:9091`, `outbox:9092`, `worker:9093` -> данные попадают в `prom_data`. RabbitMQ plugin отдаёт свои метрики на `rabbitmq:15692`, их забирает job `rabbitmq`. `cmd/replay` создаёт `notifyhub_replay_total`, но это one-shot CLI без HTTP-сервера, поэтому Prometheus его не скрейпит.
 
 Проверка targets и значения `up`:
 
@@ -98,7 +98,7 @@ curl -sG http://localhost:9090/api/v1/query --data-urlencode 'query=up' \
   | jq -r '.data.result[] | [.metric.job, .value[1]] | @tsv'
 ```
 
-Ожидаются пять targets в состоянии `up`: `prometheus`, `api`, `outbox`, `worker`, `rabbitmq`. Если target `down`, смотрите `lastError` в ответе `/api/v1/targets` и логи Prometheus:
+Ожидаются пять targets в состоянии `up`: `prometheus`, `notifyhub-api`, `notifyhub-outbox`, `notifyhub-worker` и `rabbitmq`. Если target `down`, смотрите `lastError` в ответе `/api/v1/targets` и логи Prometheus:
 
 ```sh
 docker compose --env-file .env -f deploy/docker-compose.yml logs --tail=50 prometheus
@@ -109,13 +109,13 @@ curl -fsS http://localhost:9191/metrics >/dev/null && echo api_metrics=ok
 
 ```sh
 curl -sG http://localhost:9090/api/v1/query \
-  --data-urlencode 'query=notifyhub_outbox_pending{job="outbox"}' \
+  --data-urlencode 'query=notifyhub_outbox_pending{job="notifyhub-outbox"}' \
   | jq -r '.data.result[] | [.metric.job, .value[1]] | @tsv'
 curl -sG http://localhost:9090/api/v1/query \
-  --data-urlencode 'query=sum by (channel) (notifyhub_worker_in_flight{job="worker"})' \
+  --data-urlencode 'query=sum by (channel) (notifyhub_worker_in_flight{job="notifyhub-worker"})' \
   | jq -r '.data.result[] | [.metric.channel, .value[1]] | @tsv'
 curl -sG http://localhost:9090/api/v1/query \
-  --data-urlencode 'query=rate(notifyhub_http_requests_total{job="api"}[5m])' \
+  --data-urlencode 'query=rate(notifyhub_http_requests_total{job="notifyhub-api"}[5m])' \
   | jq -r '.data.result[] | [.metric.method, .metric.code, .value[1]] | @tsv'
 ```
 
@@ -125,31 +125,66 @@ curl -sG http://localhost:9090/api/v1/query \
 
 ```sh
 curl -sG http://localhost:9090/api/v1/query \
-  --data-urlencode 'query=rabbitmq_queue_messages_ready' \
-  | jq -r '.data.result[] | [.metric.job, .value[1]] | @tsv'
+  --data-urlencode 'query=sum by (queue) (rabbitmq_queue_messages_ready{queue=~"notify\\.delivery\\..*"})' \
+  | jq -r '.data.result[] | [.metric.queue, .value[1]] | @tsv'
 curl -sG http://localhost:9090/api/v1/query \
-  --data-urlencode 'query=rabbitmq_queue_messages_unacked' \
-  | jq -r '.data.result[] | [.metric.job, .value[1]] | @tsv'
+  --data-urlencode 'query=sum by (queue) (rabbitmq_queue_messages_unacked{queue=~"notify\\.delivery\\..*"})' \
+  | jq -r '.data.result[] | [.metric.queue, .value[1]] | @tsv'
 curl -sG http://localhost:9090/api/v1/query \
-  --data-urlencode 'query=rabbitmq_queue_consumers' \
-  | jq -r '.data.result[] | [.metric.job, .value[1]] | @tsv'
+  --data-urlencode 'query=sum by (queue) (rabbitmq_queue_consumers{queue=~"notify\\.delivery\\..*"})' \
+  | jq -r '.data.result[] | [.metric.queue, .value[1]] | @tsv'
 curl -sG http://localhost:9090/api/v1/query \
   --data-urlencode 'query=rabbitmq_connections' \
   | jq -r '.data.result[] | [.metric.job, .value[1]] | @tsv'
 ```
 
-`rabbitmq_queue_messages_ready` и `rabbitmq_queue_messages_unacked` должны быть стабильны, `rabbitmq_queue_consumers` - соответствовать числу consumer'ов worker, `rabbitmq_connections` - больше нуля. Per-object metrics в `deploy/rabbitmq/rabbitmq.conf` выключены, поэтому значения агрегированы; разбивку по очередям смотрите через `rabbitmqctl` или Management API.
+`rabbitmq_queue_messages_ready` и `rabbitmq_queue_messages_unacked` должны быть стабильны, `rabbitmq_queue_consumers` - соответствовать числу consumer'ов worker, `rabbitmq_connections` - больше нуля. Per-object metrics включены, поэтому queue-серии содержат label `queue`; агрегируйте их через `sum`/`max`.
 
-Проверка конфига и формата exposition:
+Проверка конфига, правил и формата exposition:
 
 ```sh
 docker exec notifyhub-prometheus promtool check config /etc/prometheus/prometheus.yml
+docker exec notifyhub-prometheus promtool check rules /etc/prometheus/alerts.yml
 for port in 9191 9192 9193; do
   curl -s "http://localhost:$port/metrics" | docker exec -i notifyhub-prometheus promtool check metrics
 done
 ```
 
-`promtool check config` должен завершиться без ошибок, `promtool check metrics` не должен печатать замечаний. Метрики и Prometheus не имеют аутентификации и рассчитаны на локальный стенд; не публикуйте порты `9090` и `919x` наружу.
+`promtool check config` и `promtool check rules` должны завершиться без ошибок, `promtool check metrics` не должен печатать замечаний. Метрики и Prometheus не имеют аутентификации и рассчитаны на локальный стенд; не публикуйте порты `9090` и `919x` наружу.
+
+### Grafana
+
+Grafana `grafana/grafana:11.5.0` доступна на `http://localhost:3000`; локальные учётные данные задаются `GRAFANA_ADMIN_USER` и `GRAFANA_ADMIN_PASSWORD` в `.env`, по умолчанию `admin`/`admin`. Provisioning лежит в `deploy/grafana/provisioning`: datasource `Prometheus` с фиксированным UID `prometheus` и файловый provider dashboard'ов. Dashboard `NotifyHub Overview` читается из `deploy/grafana/dashboards/notifyhub.json` и доступен сразу после старта.
+
+Проверка provisioning:
+
+```sh
+curl -s -u admin:admin http://localhost:3000/api/health | jq -r '.database'
+curl -s -u admin:admin http://localhost:3000/api/datasources/uid/prometheus | jq -r '.uid'
+curl -s -u admin:admin 'http://localhost:3000/api/search?query=NotifyHub' | jq -r '.[] | [.uid, .title] | @tsv'
+```
+
+Dashboard содержит панели Create RPS, Delivery Success/Error, Delivery Error Rate, Delivery Latency p50/p95/p99, Retry/DLQ Rate, DLQ Messages, Delivery Queue Depth/Consumers, Outbox Oldest Due Age, Outbox Pending и In Flight. Переменные `channel` и `interval` заданы в JSON; при нулевом трафике панели показывают ноль благодаря `or vector(0)`, а не ошибку.
+
+Alert rules:
+
+| Алерт | Условие | `for` |
+|---|---|---|
+| `NotifyHubDLQNotEmpty` | `sum(rabbitmq_queue_messages_ready{queue=~"notify\\.dlq\\..*"}) > 0` | 5m |
+| `NotifyHubOutboxLag` | `notifyhub_outbox_oldest_age_seconds > 30` | 5m |
+| `NotifyHubDeliveryErrorRate` | доля неуспешных попыток > 5% | 10m |
+| `NotifyHubQueueBacklog` | `sum(rabbitmq_queue_messages_ready{queue=~"notify\\.delivery\\..*"}) > 1000` | 10m |
+| `NotifyHubNoConsumers` | `min(rabbitmq_queue_consumers{queue=~"notify\\.delivery\\..*"}) == 0` | 2m |
+| `NotifyHubReconnectStorm` | `increase(notifyhub_broker_reconnects_total[10m]) > 3` | 0m |
+
+Состояние правил и сработавшие алерты:
+
+```sh
+curl -s http://localhost:9090/api/v1/rules | jq -r '.data.groups[].rules[] | [.name, .state] | @tsv'
+curl -s http://localhost:9090/api/v1/alerts | jq -r '.data.alerts[] | [.labels.alertname, .state] | @tsv'
+```
+
+В Prometheus UI правила видны на `http://localhost:9090/alerts`. Для проверки сценариев отказа: остановите `worker` и создайте уведомления - `NotifyHubNoConsumers` перейдёт в `firing` через 2 минуты; отправьте постоянную ошибку webhook в DLQ - `NotifyHubDLQNotEmpty` сработает через 5 минут; остановите RabbitMQ при непустом outbox - `NotifyHubOutboxLag` сработает через 5 минут после роста возраста готового события.
 
 ### Чек-лист
 
@@ -157,8 +192,10 @@ done
 - [ ] `/healthz` и `/readyz` отвечают `200`.
 - [ ] `/healthz` и `/metrics` на `9191`, `9192` и `9193` отвечают.
 - [ ] Пять targets Prometheus в состоянии `up`.
+- [ ] `promtool check config` и `promtool check rules` проходят без ошибок.
+- [ ] Grafana отдаёт datasource `prometheus` и dashboard `NotifyHub Overview`.
 - [ ] `notifyhub_broker_reconnects_total` растёт только при переподключениях.
-- [ ] `notifyhub_outbox_pending{job="outbox"}` и `notifyhub_worker_in_flight{job="worker"}` не растут без причины.
+- [ ] `notifyhub_outbox_pending{job="notifyhub-outbox"}` и `notifyhub_worker_in_flight{job="notifyhub-worker"}` не растут без причины.
 - [ ] В `notify.*` нет устойчивого роста `messages_ready` или `messages_unacknowledged` без consumers.
 
 ## 2. DLQ
@@ -254,7 +291,7 @@ curl -s http://localhost:9193/metrics | grep -E '^notifyhub_(delivery_attempts_t
 - `notifyhub_dlq_total` растёт, когда сообщения уходят в DLQ.
 - `notifyhub_worker_duplicate_total{channel}` считает доставки, пропущенные из-за занятого advisory lock. Это признак redelivery или дубля, а не потери.
 - `notifyhub_provider_errors_total{channel,class}` разделяет ошибки провайдера на `transient` и `permanent`; `notifyhub_worker_panic_total` считает восстановленные паники.
-- `notifyhub_worker_in_flight{channel}` показывает одновременно обрабатываемые доставки. В простое - ноль, под нагрузкой - до `WORKER_CONCURRENCY` на канал на процесс. Gauge есть во всех процессах, смотрите `job="worker"`.
+- `notifyhub_worker_in_flight{channel}` показывает одновременно обрабатываемые доставки. В простое - ноль, под нагрузкой - до `WORKER_CONCURRENCY` на канал на процесс. Gauge есть во всех процессах, смотрите `job="notifyhub-worker"`.
 
 ### Состояния уведомлений
 
@@ -327,7 +364,7 @@ curl -s http://localhost:9192/metrics | grep -E '^notifyhub_(outbox_pending|outb
 
 `notifyhub_outbox_pending` считает все неопубликованные события, включая claimed и ещё не наступившие по `available_at`; SQL-запрос `pending` выше считает только готовые к публикации. `notifyhub_outbox_oldest_age_seconds` считается только по готовым событиям и равен нулю, если готовых нет. `notifyhub_outbox_published_total{result="error"}` растёт при ошибках публикации.
 
-Gauge обновляются после пачки, но не чаще раза в 5 секунд: статистика outbox троттлится, поэтому расхождение с SQL до 5 секунд нормально. Скалярные gauge есть и в других процессах; для outbox используйте `job="outbox"`.
+Gauge обновляет отдельный reporter раз в 5 секунд, поэтому расхождение с SQL до 5 секунд нормально, но при недоступном RabbitMQ значения продолжают расти. Скалярные gauge есть и в других процессах; для outbox используйте `job="notifyhub-outbox"`.
 
 Ошибки событий:
 
@@ -373,7 +410,7 @@ METRICS_ADDR=:9192 go run ./cmd/outbox
 ### Симптомы
 
 - API продолжает принимать запросы, а `/readyz` может отвечать `200`: он проверяет только PostgreSQL.
-- Outbox остаётся запущенным, накапливает события: `notifyhub_outbox_pending{job="outbox"}` и `notifyhub_outbox_oldest_age_seconds{job="outbox"}` растут, в логах есть `broker reconnect backoff` и ошибки публикации.
+- Outbox остаётся запущенным, накапливает события: `notifyhub_outbox_pending{job="notifyhub-outbox"}` и `notifyhub_outbox_oldest_age_seconds{job="notifyhub-outbox"}` растут, в логах есть `broker reconnect backoff` и ошибки публикации.
 - Worker остаётся запущенным, но во время обрыва не имеет consumers; `messages_ready` в `notify.delivery.*` растёт, в логах есть `broker reconnect backoff`.
 - Management UI `http://localhost:15672` не открывается, `rabbitmq-diagnostics -q ping` завершается ошибкой.
 - Healthcheck'и `api`, `outbox` и `worker` могут оставаться `healthy`: они проверяют HTTP или metrics-порт процесса, а не RabbitMQ.
@@ -433,7 +470,7 @@ docker exec notifyhub-rabbitmq rabbitmqctl -q list_queues name type messages mes
 docker exec notifyhub-rabbitmq rabbitmqctl -q list_bindings source_name destination_name routing_key | grep '^notify\.'
 ```
 
-После reconnect manager заново объявляет очереди `notify.delivery.*`, `notify.retry.*` и `notify.dlq.*`, а на delivery-очередях появляются consumers. `notifyhub_outbox_pending{job="outbox"}` должен пойти вниз.
+После reconnect manager заново объявляет очереди `notify.delivery.*`, `notify.retry.*` и `notify.dlq.*`, а на delivery-очередях появляются consumers. `notifyhub_outbox_pending{job="notifyhub-outbox"}` должен пойти вниз.
 
 ### Чек-лист
 
@@ -441,7 +478,7 @@ docker exec notifyhub-rabbitmq rabbitmqctl -q list_bindings source_name destinat
 - [ ] `api`, `outbox` и `worker` живы; `/healthz` на `8081`, `9192` и `9193` отвечает.
 - [ ] `notifyhub_broker_reconnects_total` увеличился, в логах есть `broker connection established`.
 - [ ] Очереди и bindings на месте, на `notify.delivery.*` есть consumers.
-- [ ] `notifyhub_outbox_pending{job="outbox"}` уменьшается, новые уведомления доходят.
+- [ ] `notifyhub_outbox_pending{job="notifyhub-outbox"}` уменьшается, новые уведомления доходят.
 - [ ] Приложения не перезапускались вручную после возврата брокера.
 - [ ] Не выполнялись `make down-v`, purge очередей и удаление строк outbox.
 
@@ -617,8 +654,8 @@ docker compose --env-file .env -f deploy/docker-compose.yml start worker
 - Worker отменяет consumers, ждёт завершения in-flight обработчиков и закрывает каналы. Неподтверждённые доставки возвращаются в очередь; ack после отменённого контекста не выполняется.
 - Outbox завершает текущую пачку, закрывает publisher и останавливает janitor. Неопубликованные строки остаются в PostgreSQL.
 - API останавливает gRPC через `GracefulStop` с таймаутом, затем HTTP и metrics, ждёт in-flight запросы и закрывает DB и gateway.
-- `make down` останавливает и удаляет контейнеры и сеть, сохраняя volumes. `make down-v` удаляет контейнеры, сеть и volumes, включая PostgreSQL, RabbitMQ и историю Prometheus в `prom_data`.
-- Prometheus не влияет на штатное завершение приложений: scraping пассивный, недоступность Prometheus не останавливает доставку. `make down` сохраняет `prom_data`, `make down-v` удаляет её.
+- `make down` останавливает и удаляет контейнеры и сеть, сохраняя volumes. `make down-v` удаляет контейнеры, сеть и volumes, включая PostgreSQL, RabbitMQ, историю Prometheus в `prom_data` и состояние Grafana в `grafana_data`.
+- Prometheus и Grafana не влияют на штатное завершение приложений: scraping пассивный, недоступность Prometheus не останавливает доставку. `make down` сохраняет `prom_data` и `grafana_data`, `make down-v` удаляет их.
 - `migrate` - one-shot: после применения схемы контейнер завершается. Перезапускать `api`, `outbox` и `worker` из-за миграции не нужно; повторный `docker compose ... up -d migrate` идемпотентен и пишет `no migrations to run`.
 
 ### Чек-лист
@@ -627,7 +664,7 @@ docker compose --env-file .env -f deploy/docker-compose.yml start worker
 - [ ] В логах worker нет ack после отмены контекста, unacked вернулись в очередь.
 - [ ] Outbox завершил текущую пачку, строки не потеряны.
 - [ ] API завершился без обрыва in-flight запросов.
-- [ ] Для полной очистки использован `make down-v`, для сохранения данных, включая `prom_data`, - `make down`.
+- [ ] Для полной очистки использован `make down-v`, для сохранения данных, включая `prom_data` и `grafana_data`, - `make down`.
 
 ## 9. Трассировка
 

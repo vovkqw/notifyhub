@@ -8,6 +8,7 @@ volumes:
   pg_data:
   rabbit_data:
   prom_data:
+  grafana_data:
 
 x-app-environment: &app-environment
   DATABASE_URL: postgres://notifyhub:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/notifyhub?sslmode=disable
@@ -118,11 +119,11 @@ services:
       - ../.env
     environment:
       <<: *app-environment
-      METRICS_ADDR: ":9191"
+      METRICS_ADDR: ":9091"
     ports:
       - "8081:8081"
       - "50051:50051"
-      - "9191:9191"
+      - "9191:9091"
     depends_on:
       postgres:
         condition: service_healthy
@@ -149,9 +150,9 @@ services:
       - ../.env
     environment:
       <<: *app-environment
-      METRICS_ADDR: ":9192"
+      METRICS_ADDR: ":9092"
     ports:
-      - "9192:9192"
+      - "9192:9092"
     depends_on:
       postgres:
         condition: service_healthy
@@ -180,9 +181,9 @@ services:
       - ../.env
     environment:
       <<: *app-environment
-      METRICS_ADDR: ":9193"
+      METRICS_ADDR: ":9093"
     ports:
-      - "9193:9193"
+      - "9193:9093"
     depends_on:
       postgres:
         condition: service_healthy
@@ -209,9 +210,11 @@ services:
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
       - --web.enable-lifecycle
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
       - prom_data:/prometheus
     ports:
       - "9090:9090"
@@ -224,6 +227,37 @@ services:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9090/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - notifyhub
+
+  grafana:
+    image: grafana/grafana:11.5.0
+    container_name: notifyhub-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/notifyhub.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     restart: unless-stopped
     networks:
       - notifyhub

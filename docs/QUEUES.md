@@ -198,7 +198,7 @@ Janitor запускается раз в минуту под `pg_try_advisory_xa
 | `notifyhub_outbox_oldest_age_seconds` | - | Возраст самой старой готовой к публикации строки |
 | `notifyhub_outbox_published_total` | `result` | Публикации: `success`, `error` |
 
-Gauge outbox обновляются после пачки, но не чаще раза в 5 секунд: SQL со статистикой троттлится, поэтому значения могут отставать от БД до 5 секунд.
+Gauge outbox обновляет отдельный reporter раз в 5 секунд независимо от relay и соединения с RabbitMQ; relay дополнительно обновляет их после пачки. Значения могут отставать от БД до 5 секунд, но не замирают при переподключении.
 
 ## Декларация и переподключение
 
@@ -212,11 +212,13 @@ Gauge outbox обновляются после пачки, но не чаще р
 
 ## Prometheus
 
-Compose запускает `prom/prometheus:v3.5.0` с конфигом `deploy/prometheus/prometheus.yml` на `http://localhost:9090`. Prometheus скрейпит приложения каждые 15 секунд: job `api` - `api:9191`, `outbox` - `outbox:9192`, `worker` - `worker:9193`; job `rabbitmq` забирает plugin-метрики с `rabbitmq:15692`. История хранится в volume `prom_data`: `make down` её сохраняет, `make down-v` удаляет.
+Compose запускает `prom/prometheus:v3.5.0` с конфигом `deploy/prometheus/prometheus.yml` и правилами `deploy/prometheus/alerts.yml` на `http://localhost:9090`. Scrape interval 5s, evaluation interval 10s, retention 7d: job `notifyhub-api` - `api:9091`, `notifyhub-outbox` - `outbox:9092`, `notifyhub-worker` - `worker:9093`; job `rabbitmq` забирает plugin-метрики с `rabbitmq:15692`. На хосте метрики приложений опубликованы как `9191`, `9192` и `9193`. История хранится в volume `prom_data`: `make down` её сохраняет, `make down-v` удаляет.
 
-Метрики RabbitMQ: `rabbitmq_queue_messages_ready`, `rabbitmq_queue_messages_unacked`, `rabbitmq_queue_consumers`, `rabbitmq_connections`. Per-object metrics в `deploy/rabbitmq/rabbitmq.conf` выключены, поэтому значения агрегированы по очередям и соединениям.
+Метрики RabbitMQ: `rabbitmq_queue_messages_ready`, `rabbitmq_queue_messages_unacked`, `rabbitmq_queue_consumers`, `rabbitmq_connections`. Per-object metrics включены, поэтому queue-серии содержат label `queue`; для алертов и dashboard используются фильтры `queue=~"notify\\.delivery\\..*"` и `queue=~"notify\\.dlq\\..*"` с `sum`/`max`.
 
-`api`, `outbox` и `worker` используют один центральный `Metrics` с приватным реестром и префиксом `notifyhub_`. Скалярные gauge есть во всех этих процессах, поэтому для outbox gauge используется `job="outbox"`, для `notifyhub_worker_in_flight` - `job="worker"`. Серии `CounterVec` появляются только после первого использования. `/metrics` и Prometheus не имеют аутентификации и рассчитаны на локальный стенд.
+`api`, `outbox` и `worker` используют один центральный `Metrics` с приватным реестром и префиксом `notifyhub_`. Скалярные gauge есть во всех этих процессах, поэтому для outbox gauge используется `job="notifyhub-outbox"`, для `notifyhub_worker_in_flight` - `job="notifyhub-worker"`. Серии `CounterVec` появляются только после первого использования. `/metrics` и Prometheus не имеют аутентификации и рассчитаны на локальный стенд.
+
+Grafana `grafana/grafana:11.5.0` доступна на `http://localhost:3000` с провижиненным datasource UID `prometheus` и dashboard `NotifyHub Overview`; JSON лежит в `deploy/grafana/dashboards/notifyhub.json`. Алерты `NotifyHubDLQNotEmpty`, `NotifyHubOutboxLag`, `NotifyHubDeliveryErrorRate`, `NotifyHubQueueBacklog`, `NotifyHubNoConsumers` и `NotifyHubReconnectStorm` описаны в `deploy/prometheus/alerts.yml`; их состояние видно в Prometheus UI `/alerts`.
 
 ## Локальная проверка
 

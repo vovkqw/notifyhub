@@ -390,6 +390,7 @@ docs/                  SPEC, DECISIONS, RUNBOOK
 - [ ] **UC-7** - replay `dead` → `pending`, новая outbox-строка, `replay_audit` с old/new `message_id`; доставка проходит.
 - [ ] **UC-8** - 101-й endpoint → `429`; disable идемпотентен; старые уведомления получают понятную ошибку, не `404`.
 - [ ] **UC-1…8** - `/healthz` 200; `/readyz` 503 при остановленной PostgreSQL; `/metrics` не на публичном порту; `notifyhub_notifications_created_total` и `notifyhub_delivery_attempts_total` растут.
+- [ ] **UC-1…8** - Grafana отдаёт провижиненный dashboard `NotifyHub Overview`; шесть alert rules проходят `promtool check rules`; остановка worker даёт `NotifyHubNoConsumers`, сообщение в DLQ - `NotifyHubDLQNotEmpty`, задержка outbox - `NotifyHubOutboxLag`.
 - [ ] **UC-1…8** - один trace в Jaeger от `CreateNotification` до provider; `go test -race ./...`, `make test-integration`, `make e2e` зелёные; 10 одновременных дублей → один вызов провайдера; crash-window описан.
 
 ## 15. Допущения
