@@ -25,7 +25,7 @@
 
 ### Retry
 
-По одной очереди на канал и задержку. По умолчанию `RETRY_DELAYS=5s,30s,2m,10m`, поэтому создаются следующие очереди:
+По одной очереди на канал и задержку. По умолчанию `RETRY_DELAYS=5s,30s,2m,10m`, поэтому создаются следующие очереди. Максимум попыток равен `len(RETRY_DELAYS)+1`, по умолчанию 5: после последней неудачи повтор не планируется, сообщение уходит в DLQ.
 
 | Очередь | Тип | Аргументы |
 |---|---|---|
@@ -97,39 +97,79 @@
 | `x-channel` | да | `email` или `webhook` |
 | `x-attempt` | да | номер попытки |
 | `traceparent` | нет | W3C trace context |
-| `x-last-error` | нет | текст последней ошибки |
+| `x-last-error` | нет | текст последней ошибки, не более 512 байт |
 
 Публикация выполняется с `delivery_mode=2` (persistent), `mandatory=true` и publisher confirms. Consumer подтверждает сообщение вручную после commit транзакции в PostgreSQL.
 
 ## Retry flow
 
-1. При временной ошибке worker одной транзакцией сохраняет attempt, статус `retrying` и событие `outbox(retry)`, затем подтверждает исходное сообщение после commit.
-2. Relay публикует persistent-сообщение в `notify.retry` с routing key `retry.<channel>.<delay>` и ждёт publisher confirm.
-3. Сообщение лежит в retry-очереди заданное в `x-message-ttl` время в миллисекундах. После истечения TTL RabbitMQ dead-letter'ит его в `notify.delivery` с routing key `<channel>`, и оно возвращается в `notify.delivery.<channel>`.
-4. Worker не использует `nack(requeue=true)` для retry, поэтому горячего цикла нет.
-5. Poison-сообщение или исчерпание `x-delivery-limit=20` приводят к dead-letter в `notify.dlx` и далее в `notify.dlq.<channel>`.
+Worker классифицирует ошибку доставки как `transient`, `permanent` или `canceled`. Успешная попытка сохраняется с outcome `success`, временная ошибка - `transient_error`, постоянная - `permanent_error`:
+
+| Класс | Признаки |
+|---|---|
+| `transient` | email: SMTP 4xx, сетевые ошибки, timeout; webhook: HTTP 408, 425, 429, 5xx, сетевые ошибки, timeout |
+| `permanent` | email: SMTP 5xx, некорректные адрес и сообщение; webhook: остальные 4xx, SSRF, redirect, некорректное сообщение, выключенный или отсутствующий endpoint |
+| `canceled` | уведомление в статусе `canceled`, новая попытка не выполняется |
+
+К `permanent` также относятся ошибки шаблона, payload и endpoint'а.
+
+1. Worker выполняет попытку с номером `attempt` из сообщения.
+2. `SaveResult` одной транзакцией сохраняет attempt, статус уведомления и `last_error`; commit выполняется до публикации retry или DLQ и до ack исходного сообщения.
+3. `success`: уведомление получает `delivered`, исходное сообщение подтверждается.
+4. `permanent_error`: уведомление сразу получает `failed`; worker публикует persistent-сообщение в `notify.dlx` с routing key `<channel>`, ждёт publisher confirm и подтверждает исходное сообщение.
+5. `transient_error` до исчерпания попыток: уведомление получает `retrying`; worker публикует persistent-сообщение напрямую в `notify.retry` с routing key `retry.<channel>.<delay>` и `attempt + 1`, ждёт publisher confirm и подтверждает исходное сообщение.
+6. Сообщение лежит в retry-очереди заданное в `x-message-ttl` время в миллисекундах. После истечения TTL RabbitMQ dead-letter'ит его в `notify.delivery` с routing key `<channel>`, и оно возвращается в `notify.delivery.<channel>`.
+7. Задержка зависит от номера неудачной попытки (для значений по умолчанию):
+
+| Неудачная попытка | Действие |
+|---|---|
+| 1 | retry через `5s`, `attempt=2` |
+| 2 | retry через `30s`, `attempt=3` |
+| 3 | retry через `2m`, `attempt=4` |
+| 4 | retry через `10m`, `attempt=5` |
+| 5 | DLQ, статус `dead` |
+
+8. `transient_error` после последней попытки: уведомление получает `dead`; worker публикует сообщение в `notify.dlx` с routing key `<channel>`, ждёт publisher confirm и подтверждает исходное сообщение. При задержках по умолчанию это пятая неудача.
+9. `canceled`: worker подтверждает сообщение без retry и DLQ.
+10. Worker не использует `nack(requeue=true)`, поэтому горячего цикла нет. Если сохранение результата или публикация retry/DLQ завершились ошибкой, handler возвращает ошибку, сообщение остаётся unacked, а `Run` завершается с ошибкой; supervisor перезапускает consumer.
+
+Текст ошибки attempt ограничен 1 КиБ, значение `x-last-error` в retry/DLQ сообщении - 512 байтами. Poison-сообщение, которое не удалось разобрать, отклоняется `Nack(false, false)` и через `notify.dlx` попадает в `notify.dlq.<channel>`; `x-delivery-limit=20` страхует очередь.
 
 ## DLQ flow
 
-1. Оператор смотрит очередь `notify.dlq.<channel>` в Management UI, Management API или через `rabbitmqctl`.
-2. Replay через `cmd/replay` создаёт новую доставку: новый delivery ID, статус `pending` и событие `outbox(delivery)`. Исходное DLQ-сообщение подтверждается только после commit.
-3. Повторная публикация старого сообщения в `notify.delivery` не выполняется.
+1. В DLQ `notify.dlq.<channel>` попадают два вида сообщений:
+   - `permanent_error`: статус `failed` сохраняется до публикации, затем сообщение публикуется в `notify.dlx` с routing key `<channel>`;
+   - `transient_error` после исчерпания попыток: статус `dead`, затем публикация в `notify.dlx`.
+2. Исходное сообщение подтверждается только после успешной публикации в DLQ.
+3. Оператор смотрит очередь `notify.dlq.<channel>` в Management UI, Management API или через `rabbitmqctl`.
+4. Replay запланирован на Stage 19 и сейчас не реализован. По плану `cmd/replay` создаст новую доставку: новый delivery ID, статус `pending` и событие `outbox(delivery)`; исходное DLQ-сообщение будет подтверждено только после commit.
+5. По плану старое сообщение не будет публиковаться повторно в `notify.delivery`.
 
 ## Publisher и Consumer
 
 Publisher использует отдельный channel в confirm mode и сериализует публикации mutex-ом. Каждая публикация выполняется с `delivery_mode=2` и `mandatory=true`, ждёт `DeferredConfirmation` до 5 секунд и возвращает ошибку при nack, таймауте или `basic.return` для unroutable сообщения. Возвраты сопоставляются по `MessageId`. `Close` закрывает channel в пределах 10 секунд и не закрывает общее соединение.
 
-Consumer открывает отдельный channel на каждый экземпляр, ставит `Qos(prefetch, 0, false)` и использует ручной ack. Handler возвращает `Ack` или `NackDrop`: успех подтверждается `Ack(false)`, poison отклоняется `Nack(false, false)`, retry и DLQ выполняются отдельной публикацией с последующим `Ack`. `Nack(requeue=true)` не используется. `NotifyCancel` и закрытие channel завершают `Run` с ошибкой, чтобы supervisor перезапустил consumer. `Close` ждёт in-flight handler и закрывает channel в пределах 10 секунд.
+Consumer открывает отдельный channel на каждый экземпляр, ставит `Qos(prefetch, 0, false)` и использует ручной ack. Handler возвращает outcome и ошибку: успешная обработка подтверждается `Ack(false)`, а ошибка сохранения результата или публикации retry/DLQ возвращается из handler, сообщение остаётся unacked, `Run` завершается с ошибкой, и supervisor перезапускает consumer. `Nack(requeue=true)` не используется. Неразобранное сообщение и паника обработчика отклоняются `Nack(false, false)` без requeue. `NotifyCancel` и закрытие channel завершают `Run` с ошибкой, чтобы supervisor перезапустил consumer. `Close` ждёт in-flight handler и закрывает channel в пределах 10 секунд.
 
-Логи содержат только `message_id`, `notification_id`, `channel`, `attempt`, `outcome` и `duration_ms`. Тело сообщения и произвольные headers не логируются.
+Логи broker содержат только `message_id`, `notification_id`, `channel`, `attempt`, `outcome` и `duration_ms`. Тело сообщения и произвольные headers не логируются.
 
-Метрики:
+Метрики broker:
 
 | Метрика | Labels | Смысл |
 |---|---|---|
 | `broker_publish_total` | `result` | Публикации: `success`, `error`, `unroutable`, `nack`, `timeout` |
 | `broker_consume_total` | `result` | Обработка: `ack`, `nack`, `error` |
 | `broker_reconnects_total` | - | Переподключения к broker |
+
+Метрики worker:
+
+| Метрика | Labels | Смысл |
+|---|---|---|
+| `delivery_attempts_total` | `channel`, `outcome` | Попытки доставки: `success`, `transient_error`, `permanent_error` |
+| `retry_scheduled_total` | `channel` | Запланированные retry |
+| `dlq_total` | `channel` | Публикации в DLQ |
+| `worker_duplicate_total` | - | Доставки, пропущенные из-за занятого advisory lock |
+| `worker_panic_total` | - | Восстановленные паники worker |
 
 ## Outbox relay
 

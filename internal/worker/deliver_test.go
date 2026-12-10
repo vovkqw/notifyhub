@@ -28,6 +28,7 @@ var (
 	testNotificationID = uuid.MustParse("11111111-1111-4111-8111-111111111111")
 	testMessageID      = uuid.MustParse("22222222-2222-4222-8222-222222222222")
 	testEndpointID     = uuid.MustParse("33333333-3333-4333-8333-333333333333")
+	testRetryDelays    = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 300 * time.Millisecond, 400 * time.Millisecond}
 )
 
 type fakeRepository struct {
@@ -286,6 +287,9 @@ func newTestService(
 	if cfg.WebhookSecretKey == nil {
 		cfg.WebhookSecretKey = testSecretKey()
 	}
+	if cfg.RetryDelays == nil {
+		cfg.RetryDelays = testRetryDelays
+	}
 
 	service, err := NewService(repo, emailSender, webhookSender, publisher, cfg)
 	if err != nil {
@@ -395,6 +399,8 @@ func TestHandleEmailTransient(t *testing.T) {
 		}
 	}
 
+	beforeRetry := counterValue(t, retryScheduledTotal.WithLabelValues(string(notification.ChannelEmail)))
+
 	message := testMessage(notification.ChannelEmail, 3)
 	traceparent := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 	outcome, err := service.Handle(context.Background(), testDelivery(t, message, traceparent))
@@ -435,8 +441,8 @@ func TestHandleEmailTransient(t *testing.T) {
 	if published.exchange != broker.ExchangeRetry {
 		t.Errorf("retry exchange = %q, want %q", published.exchange, broker.ExchangeRetry)
 	}
-	if published.routingKey != "retry.email.5s" {
-		t.Errorf("retry routing key = %q, want retry.email.5s", published.routingKey)
+	if published.routingKey != "retry.email.300ms" {
+		t.Errorf("retry routing key = %q, want retry.email.300ms", published.routingKey)
 	}
 	if published.message.MessageID != message.MessageID {
 		t.Errorf("retry message ID = %s, want %s", published.message.MessageID, message.MessageID)
@@ -455,6 +461,10 @@ func TestHandleEmailTransient(t *testing.T) {
 	}
 	if published.lastError != sendErr.Error() {
 		t.Errorf("retry last error = %q, want %q", published.lastError, sendErr.Error())
+	}
+	afterRetry := counterValue(t, retryScheduledTotal.WithLabelValues(string(notification.ChannelEmail)))
+	if afterRetry-beforeRetry != 1 {
+		t.Errorf("retry_scheduled_total delta = %v, want 1", afterRetry-beforeRetry)
 	}
 }
 
@@ -475,6 +485,13 @@ func TestHandleEmailPermanent(t *testing.T) {
 	}
 	publisher := &fakePublisher{}
 	service := newTestService(t, repo, sender, nil, publisher, Config{})
+
+	publisher.onPublish = func() {
+		if len(repo.saveResults) != 1 {
+			t.Errorf("dlq published before result save: saved = %d", len(repo.saveResults))
+		}
+	}
+	beforeDLQ := counterValue(t, dlqTotal.WithLabelValues(string(notification.ChannelEmail)))
 
 	outcome, err := service.Handle(
 		context.Background(),
@@ -503,8 +520,85 @@ func TestHandleEmailPermanent(t *testing.T) {
 	if attempt.ProviderStatus == nil || *attempt.ProviderStatus != 550 {
 		t.Errorf("attempt provider status = %v, want 550", attempt.ProviderStatus)
 	}
-	if publisher.calls != 0 {
-		t.Errorf("retry publishes = %d, want 0", publisher.calls)
+	if publisher.calls != 1 {
+		t.Fatalf("publisher calls = %d, want 1 dlq publish", publisher.calls)
+	}
+	published := publisher.last
+	if published.exchange != broker.ExchangeDLX {
+		t.Errorf("dlq exchange = %q, want %q", published.exchange, broker.ExchangeDLX)
+	}
+	if published.routingKey != string(notification.ChannelEmail) {
+		t.Errorf("dlq routing key = %q, want %q", published.routingKey, notification.ChannelEmail)
+	}
+	if published.message.Attempt != 1 {
+		t.Errorf("dlq attempt = %d, want 1", published.message.Attempt)
+	}
+	if published.lastError != sendErr.Error() {
+		t.Errorf("dlq last error = %q, want %q", published.lastError, sendErr.Error())
+	}
+	afterDLQ := counterValue(t, dlqTotal.WithLabelValues(string(notification.ChannelEmail)))
+	if afterDLQ-beforeDLQ != 1 {
+		t.Errorf("dlq_total delta = %v, want 1", afterDLQ-beforeDLQ)
+	}
+}
+
+func TestHandleTransientExhausted(t *testing.T) {
+	repo := newFakeRepository()
+	current := emailNotification()
+	repo.notifications[current.ID] = current
+	repo.templates["welcome"] = notification.Template{
+		Slug:    "welcome",
+		Subject: "Hello {{.name}}",
+		Body:    "Hi {{.name}}",
+	}
+
+	sendErr := &email.SendError{Class: email.ClassTransient, Code: 451, Err: errors.New("try later")}
+	sender := &fakeEmailSender{
+		result: email.Result{ProviderStatus: 451},
+		err:    sendErr,
+	}
+	publisher := &fakePublisher{}
+	service := newTestService(t, repo, sender, nil, publisher, Config{})
+
+	beforeDLQ := counterValue(t, dlqTotal.WithLabelValues(string(notification.ChannelEmail)))
+	message := testMessage(notification.ChannelEmail, 5)
+	outcome, err := service.Handle(context.Background(), testDelivery(t, message, ""))
+	if err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if outcome != broker.Ack {
+		t.Fatalf("Handle outcome = %v, want Ack", outcome)
+	}
+
+	if len(repo.saveResults) != 1 {
+		t.Fatalf("saved attempts = %d, want 1", len(repo.saveResults))
+	}
+	attempt := repo.saveResults[0]
+	if attempt.Status != notification.StatusDead {
+		t.Errorf("attempt status = %q, want %q", attempt.Status, notification.StatusDead)
+	}
+	if attempt.Outcome != notification.OutcomeTransientError {
+		t.Errorf("attempt outcome = %q, want %q", attempt.Outcome, notification.OutcomeTransientError)
+	}
+	if attempt.LastError == nil || !strings.Contains(*attempt.LastError, "try later") {
+		t.Errorf("attempt last error = %v, want transient error", attempt.LastError)
+	}
+	if publisher.calls != 1 {
+		t.Fatalf("publisher calls = %d, want 1 dlq publish", publisher.calls)
+	}
+	published := publisher.last
+	if published.exchange != broker.ExchangeDLX {
+		t.Errorf("dlq exchange = %q, want %q", published.exchange, broker.ExchangeDLX)
+	}
+	if published.routingKey != string(notification.ChannelEmail) {
+		t.Errorf("dlq routing key = %q, want %q", published.routingKey, notification.ChannelEmail)
+	}
+	if published.message.Attempt != 5 {
+		t.Errorf("dlq attempt = %d, want 5", published.message.Attempt)
+	}
+	afterDLQ := counterValue(t, dlqTotal.WithLabelValues(string(notification.ChannelEmail)))
+	if afterDLQ-beforeDLQ != 1 {
+		t.Errorf("dlq_total delta = %v, want 1", afterDLQ-beforeDLQ)
 	}
 }
 
@@ -638,8 +732,21 @@ func TestHandleWebhookDisabled(t *testing.T) {
 	if sender.calls != 0 {
 		t.Errorf("webhook calls = %d, want 0", sender.calls)
 	}
-	if publisher.calls != 0 {
-		t.Errorf("retry publishes = %d, want 0", publisher.calls)
+	if publisher.calls != 1 {
+		t.Fatalf("publisher calls = %d, want 1 dlq publish", publisher.calls)
+	}
+	published := publisher.last
+	if published.exchange != broker.ExchangeDLX {
+		t.Errorf("dlq exchange = %q, want %q", published.exchange, broker.ExchangeDLX)
+	}
+	if published.routingKey != string(notification.ChannelWebhook) {
+		t.Errorf("dlq routing key = %q, want %q", published.routingKey, notification.ChannelWebhook)
+	}
+	if published.message.Attempt != 1 {
+		t.Errorf("dlq attempt = %d, want 1", published.message.Attempt)
+	}
+	if !strings.Contains(published.lastError, "disabled") {
+		t.Errorf("dlq last error = %q, want disabled endpoint error", published.lastError)
 	}
 
 	if len(repo.saveResults) != 1 {
@@ -696,7 +803,7 @@ func TestHandleTerminalStatus(t *testing.T) {
 				t.Errorf("saved attempts = %d, want 0", len(repo.saveResults))
 			}
 			if publisher.calls != 0 {
-				t.Errorf("retry publishes = %d, want 0", publisher.calls)
+				t.Errorf("publisher calls = %d, want 0", publisher.calls)
 			}
 		})
 	}
@@ -810,7 +917,55 @@ func TestHandleRetryPublishError(t *testing.T) {
 		t.Errorf("attempt status = %q, want %q", repo.saveResults[0].Status, notification.StatusRetrying)
 	}
 	if publisher.calls != 1 {
-		t.Errorf("retry publishes = %d, want 1", publisher.calls)
+		t.Errorf("publisher calls = %d, want 1", publisher.calls)
+	}
+	if repo.saveResults[0].AttemptNo != 2 {
+		t.Errorf("attempt number = %d, want 2", repo.saveResults[0].AttemptNo)
+	}
+	if publisher.last.routingKey != "retry.email.200ms" {
+		t.Errorf("retry routing key = %q, want retry.email.200ms", publisher.last.routingKey)
+	}
+}
+
+func TestHandleDLQPublishError(t *testing.T) {
+	repo := newFakeRepository()
+	current := emailNotification()
+	repo.notifications[current.ID] = current
+	repo.templates["welcome"] = notification.Template{
+		Slug:    "welcome",
+		Subject: "Hello {{.name}}",
+		Body:    "Hi {{.name}}",
+	}
+
+	sendErr := &email.SendError{Class: email.ClassPermanent, Code: 550, Err: errors.New("mailbox unavailable")}
+	sender := &fakeEmailSender{
+		result: email.Result{ProviderStatus: 550},
+		err:    sendErr,
+	}
+	publisher := &fakePublisher{err: errors.New("broker unavailable")}
+	service := newTestService(t, repo, sender, nil, publisher, Config{})
+
+	_, err := service.Handle(
+		context.Background(),
+		testDelivery(t, testMessage(notification.ChannelEmail, 1), ""),
+	)
+	if err == nil {
+		t.Fatal("Handle error = nil, want dlq publish error")
+	}
+	if !strings.Contains(err.Error(), "broker unavailable") {
+		t.Errorf("Handle error = %v, want broker unavailable", err)
+	}
+	if len(repo.saveResults) != 1 {
+		t.Fatalf("saved attempts = %d, want 1", len(repo.saveResults))
+	}
+	if repo.saveResults[0].Status != notification.StatusFailed {
+		t.Errorf("attempt status = %q, want %q", repo.saveResults[0].Status, notification.StatusFailed)
+	}
+	if publisher.calls != 1 {
+		t.Errorf("publisher calls = %d, want 1", publisher.calls)
+	}
+	if publisher.last.exchange != broker.ExchangeDLX {
+		t.Errorf("publish exchange = %q, want %q", publisher.last.exchange, broker.ExchangeDLX)
 	}
 }
 
@@ -1031,6 +1186,47 @@ func TestHandleLogsDoNotLeakContent(t *testing.T) {
 	})
 }
 
+func TestHandleLogsClassificationReason(t *testing.T) {
+	repo := newFakeRepository()
+	current := emailNotification()
+	repo.notifications[current.ID] = current
+	repo.templates["welcome"] = notification.Template{
+		Slug:    "welcome",
+		Subject: "Hello {{.name}}",
+		Body:    "Hi {{.name}}",
+	}
+
+	sender := &fakeEmailSender{
+		result: email.Result{ProviderStatus: 451},
+		err: &email.SendError{
+			Class: email.ClassTransient,
+			Code:  451,
+			Err:   errors.New("try later"),
+		},
+	}
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	service := newTestService(t, repo, sender, nil, &fakePublisher{}, Config{Logger: logger})
+
+	if _, err := service.Handle(
+		context.Background(),
+		testDelivery(t, testMessage(notification.ChannelEmail, 1), ""),
+	); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+
+	logged := logs.String()
+	for _, want := range []string{
+		"class=transient",
+		"reason=smtp_4xx",
+		"action=retry",
+	} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("log does not contain %q: %s", want, logged)
+		}
+	}
+}
+
 func TestNewServiceConfig(t *testing.T) {
 	repo := newFakeRepository()
 	emailSender := &fakeEmailSender{}
@@ -1038,7 +1234,9 @@ func TestNewServiceConfig(t *testing.T) {
 	publisher := &fakePublisher{}
 	key := testSecretKey()
 
+	customDelays := []time.Duration{time.Second, 2 * time.Second}
 	service, err := NewService(repo, emailSender, webhookSender, publisher, Config{
+		RetryDelays:      customDelays,
 		WebhookSecretKey: key,
 	})
 	if err != nil {
@@ -1047,8 +1245,16 @@ func TestNewServiceConfig(t *testing.T) {
 	if service.deliveryTimeout != defaultDeliveryTimeout {
 		t.Errorf("delivery timeout = %s, want %s", service.deliveryTimeout, defaultDeliveryTimeout)
 	}
-	if service.retryDelay != defaultRetryDelay {
-		t.Errorf("retry delay = %s, want %s", service.retryDelay, defaultRetryDelay)
+	if service.retryPlan.MaxAttempts() != len(customDelays)+1 {
+		t.Errorf("max attempts = %d, want %d", service.retryPlan.MaxAttempts(), len(customDelays)+1)
+	}
+	delays := service.retryPlan.Delays()
+	if len(delays) != len(customDelays) || delays[0] != customDelays[0] {
+		t.Errorf("retry delays = %v, want %v", delays, customDelays)
+	}
+	customDelays[0] = 0
+	if service.retryPlan.Delays()[0] == 0 {
+		t.Error("service retry delays alias config slice")
 	}
 	key[0] = 0
 	if service.webhookSecretKey[0] == 0 {
@@ -1068,28 +1274,28 @@ func TestNewServiceConfig(t *testing.T) {
 			email:     emailSender,
 			webhook:   webhookSender,
 			publisher: publisher,
-			config:    Config{WebhookSecretKey: testSecretKey()},
+			config:    Config{RetryDelays: testRetryDelays, WebhookSecretKey: testSecretKey()},
 		},
 		{
 			name:      "nil email sender",
 			repo:      repo,
 			webhook:   webhookSender,
 			publisher: publisher,
-			config:    Config{WebhookSecretKey: testSecretKey()},
+			config:    Config{RetryDelays: testRetryDelays, WebhookSecretKey: testSecretKey()},
 		},
 		{
 			name:      "nil webhook sender",
 			repo:      repo,
 			email:     emailSender,
 			publisher: publisher,
-			config:    Config{WebhookSecretKey: testSecretKey()},
+			config:    Config{RetryDelays: testRetryDelays, WebhookSecretKey: testSecretKey()},
 		},
 		{
 			name:    "nil publisher",
 			repo:    repo,
 			email:   emailSender,
 			webhook: webhookSender,
-			config:  Config{WebhookSecretKey: testSecretKey()},
+			config:  Config{RetryDelays: testRetryDelays, WebhookSecretKey: testSecretKey()},
 		},
 		{
 			name:      "short key",
@@ -1097,7 +1303,10 @@ func TestNewServiceConfig(t *testing.T) {
 			email:     emailSender,
 			webhook:   webhookSender,
 			publisher: publisher,
-			config:    Config{WebhookSecretKey: testSecretKey()[:secretbox.KeySize-1]},
+			config: Config{
+				RetryDelays:      testRetryDelays,
+				WebhookSecretKey: testSecretKey()[:secretbox.KeySize-1],
+			},
 		},
 		{
 			name:      "negative timeout",
@@ -1107,17 +1316,26 @@ func TestNewServiceConfig(t *testing.T) {
 			publisher: publisher,
 			config: Config{
 				DeliveryTimeout:  -time.Second,
+				RetryDelays:      testRetryDelays,
 				WebhookSecretKey: testSecretKey(),
 			},
 		},
 		{
-			name:      "negative retry delay",
+			name:      "empty retry delays",
+			repo:      repo,
+			email:     emailSender,
+			webhook:   webhookSender,
+			publisher: publisher,
+			config:    Config{WebhookSecretKey: testSecretKey()},
+		},
+		{
+			name:      "invalid retry delays",
 			repo:      repo,
 			email:     emailSender,
 			webhook:   webhookSender,
 			publisher: publisher,
 			config: Config{
-				RetryDelay:       -time.Second,
+				RetryDelays:      []time.Duration{time.Second, time.Second},
 				WebhookSecretKey: testSecretKey(),
 			},
 		},

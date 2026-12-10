@@ -32,17 +32,16 @@ import (
 )
 
 const (
-	integrationRetryDelay   = 5 * time.Second
 	integrationPollInterval = 20 * time.Millisecond
 	integrationWaitTimeout  = 5 * time.Second
 	integrationStopTimeout  = 5 * time.Second
 )
 
 var integrationRetryDelays = []time.Duration{
-	5 * time.Second,
-	30 * time.Second,
-	2 * time.Minute,
-	10 * time.Minute,
+	100 * time.Millisecond,
+	200 * time.Millisecond,
+	300 * time.Millisecond,
+	400 * time.Millisecond,
 }
 
 type workerFixture struct {
@@ -560,7 +559,7 @@ func newWorkerService(
 
 	service, err := worker.NewService(fixture.repo, emailSender, webhookSender, publisher, worker.Config{
 		DeliveryTimeout:  5 * time.Second,
-		RetryDelay:       integrationRetryDelay,
+		RetryDelays:      integrationRetryDelays,
 		WebhookSecretKey: bytes.Repeat([]byte{0x42}, secretbox.KeySize),
 	})
 	if err != nil {
@@ -689,6 +688,59 @@ func duplicateCounterValue(t *testing.T) float64 {
 	return 0
 }
 
+// metricCounterValue возвращает сумму счётчика по значению метки.
+func metricCounterValue(t *testing.T, name, labelName, labelValue string) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+
+		var value float64
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == labelName && label.GetValue() == labelValue {
+					value += metric.GetCounter().GetValue()
+					break
+				}
+			}
+		}
+
+		return value
+	}
+
+	return 0
+}
+
+// waitMetricCounterDelta ждёт ожидаемого приращения счётчика по метке.
+func waitMetricCounterDelta(
+	t *testing.T,
+	name, labelName, labelValue string,
+	baseline, want float64,
+	timeout time.Duration,
+) {
+	t.Helper()
+
+	deadline := time.Now().Add(timeout)
+	for {
+		delta := metricCounterValue(t, name, labelName, labelValue) - baseline
+		if delta == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("%s delta = %v, want %v after %s", name, delta, want, timeout)
+			return
+		}
+		time.Sleep(integrationPollInterval)
+	}
+}
+
 func TestWorkerIntegrationRabbitMQEmailSuccessAndDuplicate(t *testing.T) {
 	fixture := setupWorkerIntegration(t)
 	rabbit := setupBrokerIntegration(t)
@@ -800,17 +852,23 @@ func TestWorkerIntegrationRabbitMQEmailSuccessAndDuplicate(t *testing.T) {
 	assertConsumerStopped(t, run)
 }
 
-func TestWorkerIntegrationRabbitMQTransientRetry(t *testing.T) {
+func TestWorkerIntegrationRabbitMQTransientRetryToDead(t *testing.T) {
 	fixture := setupWorkerIntegration(t)
 	rabbit := setupBrokerIntegration(t)
 	ctx := context.Background()
 
 	deliveryQueue := broker.DeliveryQueue(notification.ChannelEmail)
-	retryQueue := broker.RetryQueue(notification.ChannelEmail, integrationRetryDelay)
+	dlqQueue := broker.DLQ(notification.ChannelEmail)
 	purgeQueue(t, rabbit.raw, deliveryQueue)
-	purgeQueue(t, rabbit.raw, retryQueue)
+	for _, delay := range integrationRetryDelays {
+		purgeQueue(t, rabbit.raw, broker.RetryQueue(notification.ChannelEmail, delay))
+	}
+	purgeQueue(t, rabbit.raw, dlqQueue)
 	cleanupQueue(t, rabbit.raw, deliveryQueue)
-	cleanupQueue(t, rabbit.raw, retryQueue)
+	for _, delay := range integrationRetryDelays {
+		cleanupQueue(t, rabbit.raw, broker.RetryQueue(notification.ChannelEmail, delay))
+	}
+	cleanupQueue(t, rabbit.raw, dlqQueue)
 
 	notificationID := createNotification(t, fixture, notificationSpec{})
 	emailSender := newRecordingEmailSender(
@@ -823,6 +881,9 @@ func TestWorkerIntegrationRabbitMQTransientRetry(t *testing.T) {
 	)
 	webhookSender := newRecordingWebhookSender()
 	service := newWorkerService(t, fixture, emailSender, webhookSender, rabbit.publisher)
+
+	beforeRetry := metricCounterValue(t, "retry_scheduled_total", "channel", string(notification.ChannelEmail))
+	beforeDLQ := metricCounterValue(t, "dlq_total", "channel", string(notification.ChannelEmail))
 
 	message := broker.Message{
 		Version:        broker.MessageVersion,
@@ -845,84 +906,99 @@ func TestWorkerIntegrationRabbitMQTransientRetry(t *testing.T) {
 		t.Fatalf("publish delivery: %v", err)
 	}
 
-	state := waitNotificationStatus(t, fixture.pool, notificationID, notification.StatusRetrying, integrationWaitTimeout)
+	// Одно исходное сообщение должно пройти пять попыток и умереть.
+	state := waitNotificationStatus(t, fixture.pool, notificationID, notification.StatusDead, 10*time.Second)
+	if state.Attempts != 5 {
+		t.Errorf("attempts = %d, want 5", state.Attempts)
+	}
+	if state.AttemptRows != 5 {
+		t.Errorf("notification_attempts rows = %d, want 5", state.AttemptRows)
+	}
 	if state.DeliveredAt != nil {
 		t.Errorf("delivered_at = %s, want NULL", *state.DeliveredAt)
 	}
-	if state.Attempts != 1 {
-		t.Errorf("attempts = %d, want 1", state.Attempts)
-	}
-	if state.AttemptRows != 1 {
-		t.Errorf("notification_attempts rows = %d, want 1", state.AttemptRows)
+	if state.LastError == nil || strings.TrimSpace(*state.LastError) == "" {
+		t.Errorf("last_error = %v, want nonempty", state.LastError)
 	}
 
 	attempts := readAttempts(t, fixture.pool, notificationID)
-	if len(attempts) != 1 {
-		t.Fatalf("attempt rows = %d, want 1", len(attempts))
+	if len(attempts) != 5 {
+		t.Fatalf("attempt rows = %d, want 5", len(attempts))
 	}
-	if attempts[0].AttemptNo != 1 {
-		t.Errorf("attempt_no = %d, want 1", attempts[0].AttemptNo)
-	}
-	if attempts[0].Outcome != notification.OutcomeTransientError {
-		t.Errorf("outcome = %q, want %q", attempts[0].Outcome, notification.OutcomeTransientError)
-	}
-	if attempts[0].ProviderStatus == nil || *attempts[0].ProviderStatus != 451 {
-		t.Errorf("provider_status = %v, want 451", attempts[0].ProviderStatus)
-	}
-	if attempts[0].Error == nil || !strings.Contains(*attempts[0].Error, "temporary upstream failure") {
-		t.Errorf("attempt error = %v, want transient provider error", attempts[0].Error)
-	}
-
-	retryDelivery := getQueueMessage(t, rabbit.raw, retryQueue, integrationWaitTimeout)
-	if retryDelivery.Exchange != broker.ExchangeRetry {
-		t.Errorf("retry exchange = %q, want %q", retryDelivery.Exchange, broker.ExchangeRetry)
-	}
-	if retryDelivery.RoutingKey != broker.RetryRoutingKey(notification.ChannelEmail, integrationRetryDelay) {
-		t.Errorf("retry routing key = %q, want %q", retryDelivery.RoutingKey,
-			broker.RetryRoutingKey(notification.ChannelEmail, integrationRetryDelay))
-	}
-	if retryDelivery.MessageId != message.MessageID.String() {
-		t.Errorf("retry MessageId = %q, want %q", retryDelivery.MessageId, message.MessageID)
+	for index, attempt := range attempts {
+		wantAttemptNo := int32(index + 1) //nolint:gosec // в тесте ровно пять попыток
+		if attempt.AttemptNo != wantAttemptNo {
+			t.Errorf("attempt_no = %d, want %d", attempt.AttemptNo, wantAttemptNo)
+		}
+		if attempt.Outcome != notification.OutcomeTransientError {
+			t.Errorf("attempt %d outcome = %q, want %q",
+				attempt.AttemptNo, attempt.Outcome, notification.OutcomeTransientError)
+		}
+		if attempt.Error == nil || strings.TrimSpace(*attempt.Error) == "" {
+			t.Errorf("attempt %d error = %v, want nonempty", attempt.AttemptNo, attempt.Error)
+		}
+		if attempt.ProviderStatus == nil || *attempt.ProviderStatus != 451 {
+			t.Errorf("attempt %d provider_status = %v, want 451", attempt.AttemptNo, attempt.ProviderStatus)
+		}
 	}
 
-	var retryMessage broker.Message
-	if err := json.Unmarshal(retryDelivery.Body, &retryMessage); err != nil {
-		t.Fatalf("unmarshal retry body: %v", err)
+	dlqDelivery := getQueueMessage(t, rabbit.raw, dlqQueue, integrationWaitTimeout)
+	if dlqDelivery.Exchange != broker.ExchangeDLX {
+		t.Errorf("dlq exchange = %q, want %q", dlqDelivery.Exchange, broker.ExchangeDLX)
 	}
-	if retryMessage.Version != broker.MessageVersion {
-		t.Errorf("retry version = %d, want %d", retryMessage.Version, broker.MessageVersion)
+	if dlqDelivery.RoutingKey != string(notification.ChannelEmail) {
+		t.Errorf("dlq routing key = %q, want %q", dlqDelivery.RoutingKey, notification.ChannelEmail)
 	}
-	if retryMessage.MessageID != message.MessageID {
-		t.Errorf("retry message ID = %s, want %s", retryMessage.MessageID, message.MessageID)
-	}
-	if retryMessage.NotificationID != notificationID {
-		t.Errorf("retry notification ID = %s, want %s", retryMessage.NotificationID, notificationID)
-	}
-	if retryMessage.Channel != notification.ChannelEmail {
-		t.Errorf("retry channel = %q, want %q", retryMessage.Channel, notification.ChannelEmail)
-	}
-	if retryMessage.Attempt != 2 {
-		t.Errorf("retry attempt = %d, want 2", retryMessage.Attempt)
+	if dlqDelivery.MessageId != message.MessageID.String() {
+		t.Errorf("dlq MessageId = %q, want %q", dlqDelivery.MessageId, message.MessageID)
 	}
 
-	headers := retryDelivery.Headers
+	var dlqMessage broker.Message
+	if err := json.Unmarshal(dlqDelivery.Body, &dlqMessage); err != nil {
+		t.Fatalf("unmarshal dlq body: %v", err)
+	}
+	if dlqMessage.Version != broker.MessageVersion {
+		t.Errorf("dlq version = %d, want %d", dlqMessage.Version, broker.MessageVersion)
+	}
+	if dlqMessage.MessageID != message.MessageID {
+		t.Errorf("dlq message ID = %s, want %s", dlqMessage.MessageID, message.MessageID)
+	}
+	if dlqMessage.NotificationID != notificationID {
+		t.Errorf("dlq notification ID = %s, want %s", dlqMessage.NotificationID, notificationID)
+	}
+	if dlqMessage.Channel != notification.ChannelEmail {
+		t.Errorf("dlq channel = %q, want %q", dlqMessage.Channel, notification.ChannelEmail)
+	}
+	if dlqMessage.Attempt != 5 {
+		t.Errorf("dlq attempt = %d, want 5", dlqMessage.Attempt)
+	}
+
+	headers := dlqDelivery.Headers
+	lastError, _ := headers[broker.HeaderLastError].(string)
+	if lastError == "" {
+		t.Errorf("header %s is empty, want nonempty", broker.HeaderLastError)
+	}
+	if len(lastError) > 512 {
+		t.Errorf("header %s length = %d, want at most 512", broker.HeaderLastError, len(lastError))
+	}
+	if got := headers[broker.HeaderAttempt]; got != int32(5) {
+		t.Errorf("header %s = %v, want 5", broker.HeaderAttempt, got)
+	}
 	if got := headers[broker.HeaderMessageID]; got != message.MessageID.String() {
 		t.Errorf("header %s = %v, want %s", broker.HeaderMessageID, got, message.MessageID)
 	}
 	if got := headers[broker.HeaderNotificationID]; got != notificationID.String() {
 		t.Errorf("header %s = %v, want %s", broker.HeaderNotificationID, got, notificationID)
 	}
-	if got := headers[broker.HeaderChannel]; got != string(notification.ChannelEmail) {
-		t.Errorf("header %s = %v, want %q", broker.HeaderChannel, got, notification.ChannelEmail)
-	}
-	if got := headers[broker.HeaderAttempt]; got != int32(2) {
-		t.Errorf("header %s = %v, want 2", broker.HeaderAttempt, got)
-	}
-	lastError, _ := headers[broker.HeaderLastError].(string)
-	if !strings.Contains(lastError, "451") {
-		t.Errorf("header %s = %q, want transient error with 451", broker.HeaderLastError, lastError)
+
+	if calls := emailSender.snapshot(); len(calls) != 5 {
+		t.Errorf("email calls = %d, want 5", len(calls))
 	}
 
+	waitMetricCounterDelta(t, "retry_scheduled_total", "channel", string(notification.ChannelEmail),
+		beforeRetry, 4, integrationWaitTimeout)
+	waitMetricCounterDelta(t, "dlq_total", "channel", string(notification.ChannelEmail),
+		beforeDLQ, 1, integrationWaitTimeout)
 	assertConsumerStopped(t, run)
 }
 
@@ -980,8 +1056,31 @@ func TestWorkerIntegrationDirectHandleDisabledWebhookAndCanceled(t *testing.T) {
 	if attempts[0].Error == nil || !strings.Contains(*attempts[0].Error, "disabled") {
 		t.Errorf("webhook attempt error = %v, want disabled endpoint error", attempts[0].Error)
 	}
-	if calls := publisher.snapshot(); len(calls) != 0 {
-		t.Errorf("publisher calls after disabled webhook = %d, want 0", len(calls))
+	disabledPublishes := publisher.snapshot()
+	if len(disabledPublishes) != 1 {
+		t.Fatalf("publisher calls after disabled webhook = %d, want 1 dlq publish", len(disabledPublishes))
+	}
+	disabledDLQ := disabledPublishes[0]
+	if disabledDLQ.exchange != broker.ExchangeDLX {
+		t.Errorf("disabled webhook dlq exchange = %q, want %q", disabledDLQ.exchange, broker.ExchangeDLX)
+	}
+	if disabledDLQ.routingKey != string(notification.ChannelWebhook) {
+		t.Errorf("disabled webhook dlq routing key = %q, want %q",
+			disabledDLQ.routingKey, notification.ChannelWebhook)
+	}
+	if disabledDLQ.message.Channel != notification.ChannelWebhook {
+		t.Errorf("disabled webhook dlq channel = %q, want %q",
+			disabledDLQ.message.Channel, notification.ChannelWebhook)
+	}
+	if disabledDLQ.message.NotificationID != webhookNotificationID {
+		t.Errorf("disabled webhook dlq notification ID = %s, want %s",
+			disabledDLQ.message.NotificationID, webhookNotificationID)
+	}
+	if disabledDLQ.message.Attempt != 1 {
+		t.Errorf("disabled webhook dlq attempt = %d, want 1", disabledDLQ.message.Attempt)
+	}
+	if !strings.Contains(disabledDLQ.lastError, "disabled") {
+		t.Errorf("disabled webhook dlq last error = %q, want disabled endpoint error", disabledDLQ.lastError)
 	}
 
 	canceledNotificationID := createNotification(t, fixture, notificationSpec{
@@ -1015,6 +1114,9 @@ func TestWorkerIntegrationDirectHandleDisabledWebhookAndCanceled(t *testing.T) {
 	}
 	if state.AttemptRows != 0 {
 		t.Errorf("canceled notification_attempts rows = %d, want 0", state.AttemptRows)
+	}
+	if calls := publisher.snapshot(); len(calls) != 1 {
+		t.Errorf("publisher calls after canceled notification = %d, want 1 disabled webhook dlq", len(calls))
 	}
 }
 
@@ -1157,8 +1259,28 @@ func TestWorkerIntegrationPermanentEmailError(t *testing.T) {
 		t.Errorf("attempt error = %v, want permanent provider error", attempts[0].Error)
 	}
 
-	if calls := publisher.snapshot(); len(calls) != 0 {
-		t.Errorf("publisher calls after permanent error = %d, want 0 retry publishes", len(calls))
+	published := publisher.snapshot()
+	if len(published) != 1 {
+		t.Fatalf("publisher calls after permanent error = %d, want 1 dlq publish", len(published))
+	}
+	dlqCall := published[0]
+	if dlqCall.exchange != broker.ExchangeDLX {
+		t.Errorf("dlq exchange = %q, want %q", dlqCall.exchange, broker.ExchangeDLX)
+	}
+	if dlqCall.routingKey != string(notification.ChannelEmail) {
+		t.Errorf("dlq routing key = %q, want %q", dlqCall.routingKey, notification.ChannelEmail)
+	}
+	if dlqCall.message.Channel != notification.ChannelEmail {
+		t.Errorf("dlq channel = %q, want %q", dlqCall.message.Channel, notification.ChannelEmail)
+	}
+	if dlqCall.message.NotificationID != notificationID {
+		t.Errorf("dlq notification ID = %s, want %s", dlqCall.message.NotificationID, notificationID)
+	}
+	if dlqCall.message.Attempt != 1 {
+		t.Errorf("dlq attempt = %d, want 1", dlqCall.message.Attempt)
+	}
+	if !strings.Contains(dlqCall.lastError, "mailbox unavailable") {
+		t.Errorf("dlq last error = %q, want mailbox unavailable", dlqCall.lastError)
 	}
 	if calls := emailSender.snapshot(); len(calls) != 1 {
 		t.Errorf("email calls = %d, want 1", len(calls))

@@ -26,7 +26,6 @@ import (
 
 const (
 	defaultDeliveryTimeout = 15 * time.Second
-	defaultRetryDelay      = 5 * time.Second
 	maxErrorBytes          = 1024
 	emptyWebhookBody       = "{}"
 	redactedValue          = "[REDACTED]"
@@ -50,7 +49,7 @@ type Publisher interface {
 // Config - настройки обработчика доставки.
 type Config struct {
 	DeliveryTimeout  time.Duration
-	RetryDelay       time.Duration
+	RetryDelays      []time.Duration
 	WebhookSecretKey []byte
 	Logger           *slog.Logger
 }
@@ -62,7 +61,7 @@ type Service struct {
 	webhookSender    WebhookSender
 	publisher        Publisher
 	deliveryTimeout  time.Duration
-	retryDelay       time.Duration
+	retryPlan        *RetryPlan
 	webhookSecretKey []byte
 	logger           *slog.Logger
 }
@@ -96,12 +95,9 @@ func NewService(
 		deliveryTimeout = defaultDeliveryTimeout
 	}
 
-	retryDelay := cfg.RetryDelay
-	if retryDelay < 0 {
-		return nil, errors.New("worker: retry delay must not be negative")
-	}
-	if retryDelay == 0 {
-		retryDelay = defaultRetryDelay
+	retryPlan, err := NewRetryPlan(cfg.RetryDelays)
+	if err != nil {
+		return nil, fmt.Errorf("worker: build retry plan: %w", err)
 	}
 
 	if len(cfg.WebhookSecretKey) != secretbox.KeySize {
@@ -124,7 +120,7 @@ func NewService(
 		webhookSender:    webhookSender,
 		publisher:        publisher,
 		deliveryTimeout:  deliveryTimeout,
-		retryDelay:       retryDelay,
+		retryPlan:        retryPlan,
 		webhookSecretKey: bytes.Clone(cfg.WebhookSecretKey),
 		logger:           logger,
 	}, nil
@@ -211,6 +207,13 @@ func (s *Service) deliver(ctx context.Context, message broker.Message, tracepare
 		return fmt.Errorf("get notification %s: %w", message.NotificationID, err)
 	}
 
+	if current.Status == notification.StatusCanceled {
+		s.logMessage(ctx, slog.LevelInfo, "worker notification skipped", message,
+			slog.String("class", ClassCanceled.String()),
+			slog.String("reason", "notification_canceled"),
+		)
+		return nil
+	}
 	if current.Status.Terminal() {
 		s.logMessage(ctx, slog.LevelInfo, "worker notification skipped", message,
 			slog.String("status", string(current.Status)),
@@ -219,15 +222,22 @@ func (s *Service) deliver(ctx context.Context, message broker.Message, tracepare
 		return nil
 	}
 
-	attempt, transient, err := s.deliverAttempt(ctx, current, message)
+	attempt, err := s.deliverAttempt(ctx, current, message)
 	if err != nil {
 		return err
 	}
+	if attempt.Action == actionCanceled {
+		s.logMessage(ctx, slog.LevelInfo, "worker notification skipped", message,
+			slog.String("class", attempt.Class.String()),
+			slog.String("reason", attempt.Reason),
+		)
+		return nil
+	}
 
-	if err := s.repo.SaveResult(ctx, attempt); err != nil {
+	if err := s.repo.SaveResult(ctx, attempt.Result); err != nil {
 		if errors.Is(err, notification.ErrInvalidState) {
 			s.logMessage(ctx, slog.LevelInfo, "worker result skipped", message,
-				slog.String("status", string(attempt.Status)),
+				slog.String("status", string(attempt.Result.Status)),
 				slog.String("reason", "invalid_state"),
 			)
 			return nil
@@ -236,106 +246,191 @@ func (s *Service) deliver(ctx context.Context, message broker.Message, tracepare
 		return fmt.Errorf("save result for notification %s: %w", message.NotificationID, err)
 	}
 
-	observeDelivery(string(message.Channel), string(attempt.Outcome))
+	observeDelivery(string(message.Channel), string(attempt.Result.Outcome))
 	s.logAttempt(ctx, message, attempt)
 
-	if !transient {
-		return nil
-	}
-
-	if err := s.publishRetry(ctx, message, attempt, traceparent); err != nil {
-		return fmt.Errorf("publish retry for notification %s: %w", message.NotificationID, err)
+	switch attempt.Action {
+	case actionRetry:
+		if err := s.publishRetry(ctx, message, attempt, traceparent); err != nil {
+			return fmt.Errorf("publish retry for notification %s: %w", message.NotificationID, err)
+		}
+	case actionDLQ:
+		if err := s.publishDLQ(ctx, message, attempt, traceparent); err != nil {
+			return fmt.Errorf("publish dlq for notification %s: %w", message.NotificationID, err)
+		}
 	}
 
 	return nil
 }
 
-// attemptOutcome - итог одной попытки до сохранения в репозиторий.
-type attemptOutcome struct {
-	Status         notification.Status
-	Outcome        notification.Outcome
-	ProviderStatus *int32
-	ErrorText      string
-	Transient      bool
+// attemptAction - действие после сохранения результата попытки.
+type attemptAction uint8
+
+const (
+	actionNone attemptAction = iota
+	actionRetry
+	actionDLQ
+	actionCanceled
+)
+
+// String возвращает имя действия.
+func (a attemptAction) String() string {
+	switch a {
+	case actionNone:
+		return "ack"
+	case actionRetry:
+		return "retry"
+	case actionDLQ:
+		return "dlq"
+	case actionCanceled:
+		return "canceled"
+	default:
+		return "unknown"
+	}
 }
 
-// deliverAttempt выбирает провайдера и собирает результат попытки.
+// deliveryAttempt - сохранённый результат попытки и следующее действие.
+type deliveryAttempt struct {
+	Result      AttemptResult
+	Class       Class
+	Reason      string
+	Action      attemptAction
+	RetryDelay  time.Duration
+	NextAttempt int
+}
+
+// deliverAttempt выбирает провайдера и классифицирует результат попытки.
 func (s *Service) deliverAttempt(
 	ctx context.Context,
 	current notification.Notification,
 	message broker.Message,
-) (AttemptResult, bool, error) {
+) (deliveryAttempt, error) {
 	started := time.Now()
-	attempt := AttemptResult{
+
+	providerStatus, failure := s.deliverProvider(ctx, current, message)
+	finished := time.Now()
+
+	result := AttemptResult{
 		NotificationID: current.ID,
 		AttemptNo:      message.Attempt,
+		ProviderStatus: providerStatus,
+		Duration:       finished.Sub(started),
 		StartedAt:      started,
+		FinishedAt:     finished,
+	}
+	if failure == nil {
+		result.Status = notification.StatusDelivered
+		result.Outcome = notification.OutcomeSuccess
+		return deliveryAttempt{Result: result, Action: actionNone}, nil
 	}
 
-	var (
-		result attemptOutcome
-		err    error
-	)
+	errorText := truncateError(failure.Error())
+	if errorText != "" {
+		result.Error = &errorText
+		result.LastError = &errorText
+	}
+
+	class := Classify(failure)
+
+	attempt := deliveryAttempt{
+		Result: result,
+		Class:  class,
+		Reason: failureReason(failure),
+	}
+
+	switch class {
+	case ClassTransient:
+		result.Outcome = notification.OutcomeTransientError
+		result.Status = notification.StatusRetrying
+		decision, err := s.retryPlan.Plan(message.Attempt)
+		if err != nil {
+			return deliveryAttempt{}, fmt.Errorf("plan retry for attempt %d: %w", message.Attempt, err)
+		}
+		if decision.Dead {
+			result.Status = notification.StatusDead
+			attempt.Action = actionDLQ
+		} else {
+			attempt.Action = actionRetry
+			attempt.RetryDelay = decision.Delay
+			attempt.NextAttempt = decision.NextAttempt
+		}
+	case ClassPermanent:
+		result.Outcome = notification.OutcomePermanentError
+		result.Status = notification.StatusFailed
+		attempt.Action = actionDLQ
+	case ClassCanceled:
+		attempt.Action = actionCanceled
+	default:
+		result.Outcome = notification.OutcomePermanentError
+		result.Status = notification.StatusFailed
+		attempt.Action = actionDLQ
+	}
+
+	attempt.Result = result
+	return attempt, nil
+}
+
+// deliverProvider вызывает провайдера выбранного канала.
+func (s *Service) deliverProvider(
+	ctx context.Context,
+	current notification.Notification,
+	message broker.Message,
+) (*int32, error) {
 	switch message.Channel {
 	case notification.ChannelEmail:
-		result, err = s.deliverEmail(ctx, current)
+		return s.deliverEmail(ctx, current)
 	case notification.ChannelWebhook:
-		result, err = s.deliverWebhook(ctx, current, message)
+		return s.deliverWebhook(ctx, current, message)
 	default:
-		result = permanentOutcome("unsupported notification channel")
+		return nil, newPermanentFailure(
+			"channel_unsupported",
+			fmt.Errorf("unsupported notification channel %q", message.Channel),
+		)
 	}
-	if err != nil {
-		return AttemptResult{}, false, err
-	}
-
-	finished := time.Now()
-	attempt.FinishedAt = finished
-	attempt.Duration = finished.Sub(started)
-	attempt.Status = result.Status
-	attempt.Outcome = result.Outcome
-	attempt.ProviderStatus = result.ProviderStatus
-	if result.ErrorText != "" {
-		text := truncateError(result.ErrorText)
-		attempt.Error = &text
-		attempt.LastError = &text
-	}
-
-	return attempt, result.Transient, nil
 }
 
 // deliverEmail рендерит шаблон и вызывает email-провайдера.
 func (s *Service) deliverEmail(
 	ctx context.Context,
 	current notification.Notification,
-) (attemptOutcome, error) {
+) (*int32, error) {
 	if current.Email == nil || strings.TrimSpace(*current.Email) == "" {
-		return permanentOutcome("notification email is empty"), nil
+		return nil, newPermanentFailure("email_missing", errors.New("notification email is empty"))
 	}
 	if current.TemplateSlug == nil || strings.TrimSpace(*current.TemplateSlug) == "" {
-		return permanentOutcome("notification template slug is empty"), nil
+		return nil, newPermanentFailure(
+			"template_slug_missing",
+			errors.New("notification template slug is empty"),
+		)
 	}
 
 	slug := *current.TemplateSlug
 	tpl, err := s.repo.GetTemplate(ctx, slug)
 	if err != nil {
 		if errors.Is(err, notification.ErrNotFound) {
-			return permanentOutcome(fmt.Sprintf("template %q not found", slug)), nil
+			return nil, newPermanentFailure(
+				"template_not_found",
+				fmt.Errorf("template %q not found", slug),
+			)
 		}
 
-		return attemptOutcome{}, fmt.Errorf("get template %q: %w", slug, err)
+		return nil, newTransientFailure("database_error", fmt.Errorf("get template %q: %w", slug, err))
 	}
 
 	payload := make(map[string]any)
 	if len(bytes.TrimSpace(current.Payload)) > 0 {
 		if err := json.Unmarshal(current.Payload, &payload); err != nil {
-			return permanentOutcome(fmt.Sprintf("decode payload: %v", err)), nil
+			return nil, newPermanentFailure(
+				"payload_invalid",
+				fmt.Errorf("decode payload: %w", err),
+			)
 		}
 	}
 
 	data := template.BuildData(payload, current.ID, *current.Email)
 	rendered, err := template.Render(tpl.Subject, tpl.Body, data)
 	if err != nil {
-		return permanentOutcome(fmt.Sprintf("render template: %v", err)), nil
+		return nil, newPermanentFailure("template_render", fmt.Errorf("render template: %w", err))
 	}
 
 	message := email.EmailMessage{
@@ -351,7 +446,7 @@ func (s *Service) deliverEmail(
 	result, sendErr := s.emailSender.Send(providerCtx, message)
 	providerStatus := statusPointer(result.ProviderStatus)
 	if sendErr == nil {
-		return successOutcome(providerStatus), nil
+		return providerStatus, nil
 	}
 
 	errorText := redactSensitive(
@@ -361,11 +456,8 @@ func (s *Service) deliverEmail(
 		message.To,
 		string(current.Payload),
 	)
-	if email.Classify(sendErr) == email.ClassPermanent {
-		return failedOutcome(errorText, providerStatus), nil
-	}
 
-	return transientOutcome(errorText, providerStatus), nil
+	return providerStatus, newProviderFailure(sendErr, errorText)
 }
 
 // deliverWebhook расшифровывает секрет endpoint и вызывает webhook-провайдера.
@@ -373,22 +465,34 @@ func (s *Service) deliverWebhook(
 	ctx context.Context,
 	current notification.Notification,
 	deliveryMessage broker.Message,
-) (attemptOutcome, error) {
+) (*int32, error) {
 	if current.WebhookEndpointID == nil {
-		return permanentOutcome("notification webhook endpoint is empty"), nil
+		return nil, newPermanentFailure(
+			"webhook_endpoint_missing",
+			errors.New("notification webhook endpoint is empty"),
+		)
 	}
 
 	endpointID := *current.WebhookEndpointID
 	endpoint, err := s.repo.GetWebhookEndpoint(ctx, endpointID)
 	if err != nil {
 		if errors.Is(err, notification.ErrNotFound) {
-			return permanentOutcome(fmt.Sprintf("webhook endpoint %s not found", endpointID)), nil
+			return nil, newPermanentFailure(
+				"webhook_endpoint_not_found",
+				fmt.Errorf("webhook endpoint %s not found", endpointID),
+			)
 		}
 
-		return attemptOutcome{}, fmt.Errorf("get webhook endpoint %s: %w", endpointID, err)
+		return nil, newTransientFailure(
+			"database_error",
+			fmt.Errorf("get webhook endpoint %s: %w", endpointID, err),
+		)
 	}
 	if !endpoint.Enabled {
-		return permanentOutcome(fmt.Sprintf("webhook endpoint %s is disabled", endpointID)), nil
+		return nil, newPermanentFailure(
+			"webhook_endpoint_disabled",
+			fmt.Errorf("webhook endpoint %s is disabled", endpointID),
+		)
 	}
 
 	secretBytes, err := secretbox.Open(
@@ -398,7 +502,10 @@ func (s *Service) deliverWebhook(
 		endpoint.ID[:],
 	)
 	if err != nil {
-		return permanentOutcome(fmt.Sprintf("decrypt webhook secret: %v", err)), nil
+		return nil, newPermanentFailure(
+			"webhook_secret_decrypt",
+			fmt.Errorf("decrypt webhook secret: %w", err),
+		)
 	}
 	// API выдаёт секрет в base64url без padding, эту строку получатель использует как ключ HMAC.
 	secret := []byte(base64.RawURLEncoding.EncodeToString(secretBytes))
@@ -406,6 +513,9 @@ func (s *Service) deliverWebhook(
 	body := bytes.Clone(current.Payload)
 	if len(bytes.TrimSpace(body)) == 0 {
 		body = []byte(emptyWebhookBody)
+	}
+	if !json.Valid(body) {
+		return nil, newPermanentFailure("payload_invalid", errors.New("webhook payload is not valid JSON"))
 	}
 
 	message := webhook.WebhookMessage{
@@ -424,7 +534,7 @@ func (s *Service) deliverWebhook(
 	result, sendErr := s.webhookSender.Send(providerCtx, message)
 	providerStatus := statusPointer(result.ProviderStatus)
 	if sendErr == nil {
-		return successOutcome(providerStatus), nil
+		return providerStatus, nil
 	}
 
 	errorText := redactSensitive(
@@ -436,18 +546,15 @@ func (s *Service) deliverWebhook(
 		string(body),
 		string(current.Payload),
 	)
-	if webhook.ClassifyError(sendErr) == webhook.Permanent {
-		return failedOutcome(errorText, providerStatus), nil
-	}
 
-	return transientOutcome(errorText, providerStatus), nil
+	return providerStatus, newProviderFailure(sendErr, errorText)
 }
 
 // publishRetry публикует сообщение повтора после успешного сохранения попытки.
 func (s *Service) publishRetry(
 	ctx context.Context,
 	message broker.Message,
-	attempt AttemptResult,
+	attempt deliveryAttempt,
 	traceparent string,
 ) error {
 	retry := broker.Message{
@@ -455,57 +562,84 @@ func (s *Service) publishRetry(
 		MessageID:      message.MessageID,
 		NotificationID: message.NotificationID,
 		Channel:        message.Channel,
-		Attempt:        message.Attempt + 1,
+		Attempt:        attempt.NextAttempt,
 	}
 
 	lastError := ""
-	if attempt.LastError != nil {
-		lastError = *attempt.LastError
+	if attempt.Result.LastError != nil {
+		lastError = truncateHeaderError(*attempt.Result.LastError)
 	}
 
-	return s.publisher.PublishMessage(
+	if err := s.publisher.PublishMessage(
 		ctx,
 		broker.ExchangeRetry,
-		broker.RetryRoutingKey(message.Channel, s.retryDelay),
+		broker.RetryRoutingKey(message.Channel, attempt.RetryDelay),
 		retry,
 		traceparent,
 		lastError,
+	); err != nil {
+		return fmt.Errorf(
+			"publish retry %s attempt %d: %w",
+			message.Channel,
+			attempt.NextAttempt,
+			err,
+		)
+	}
+
+	observeRetryScheduled(string(message.Channel))
+	s.logMessage(ctx, slog.LevelInfo, "worker retry scheduled", message,
+		slog.Int("next_attempt", attempt.NextAttempt),
+		slog.Int64("delay_ms", attempt.RetryDelay.Milliseconds()),
+		slog.String("reason", attempt.Reason),
 	)
+
+	return nil
 }
 
-// successOutcome собирает успешный результат попытки.
-func successOutcome(providerStatus *int32) attemptOutcome {
-	return attemptOutcome{
-		Status:         notification.StatusDelivered,
-		Outcome:        notification.OutcomeSuccess,
-		ProviderStatus: providerStatus,
+// publishDLQ публикует сообщение в DLQ после успешного сохранения попытки.
+func (s *Service) publishDLQ(
+	ctx context.Context,
+	message broker.Message,
+	attempt deliveryAttempt,
+	traceparent string,
+) error {
+	dlq := broker.Message{
+		Version:        broker.MessageVersion,
+		MessageID:      message.MessageID,
+		NotificationID: message.NotificationID,
+		Channel:        message.Channel,
+		Attempt:        attempt.Result.AttemptNo,
 	}
-}
 
-// transientOutcome собирает результат временной ошибки.
-func transientOutcome(errorText string, providerStatus *int32) attemptOutcome {
-	return attemptOutcome{
-		Status:         notification.StatusRetrying,
-		Outcome:        notification.OutcomeTransientError,
-		ProviderStatus: providerStatus,
-		ErrorText:      errorText,
-		Transient:      true,
+	lastError := ""
+	if attempt.Result.LastError != nil {
+		lastError = truncateHeaderError(*attempt.Result.LastError)
 	}
-}
 
-// failedOutcome собирает результат постоянной ошибки.
-func failedOutcome(errorText string, providerStatus *int32) attemptOutcome {
-	return attemptOutcome{
-		Status:         notification.StatusFailed,
-		Outcome:        notification.OutcomePermanentError,
-		ProviderStatus: providerStatus,
-		ErrorText:      errorText,
+	if err := s.publisher.PublishMessage(
+		ctx,
+		broker.ExchangeDLX,
+		string(message.Channel),
+		dlq,
+		traceparent,
+		lastError,
+	); err != nil {
+		return fmt.Errorf(
+			"publish dlq %s attempt %d: %w",
+			message.Channel,
+			attempt.Result.AttemptNo,
+			err,
+		)
 	}
-}
 
-// permanentOutcome собирает постоянную ошибку до вызова провайдера.
-func permanentOutcome(errorText string) attemptOutcome {
-	return failedOutcome(errorText, nil)
+	observeDLQ(string(message.Channel))
+	s.logMessage(ctx, slog.LevelInfo, "worker delivery sent to dlq", message,
+		slog.String("class", attempt.Class.String()),
+		slog.String("reason", attempt.Reason),
+		slog.String("status", string(attempt.Result.Status)),
+	)
+
+	return nil
 }
 
 // statusPointer преобразует статус провайдера в указатель.
@@ -559,23 +693,30 @@ func (s *Service) logMessage(
 }
 
 // logAttempt пишет итог сохранённой попытки без тела и секретов.
-func (s *Service) logAttempt(ctx context.Context, message broker.Message, attempt AttemptResult) {
+func (s *Service) logAttempt(ctx context.Context, message broker.Message, attempt deliveryAttempt) {
 	attrs := messageLogAttrs(message)
 	attrs = append(
 		attrs,
-		slog.String("outcome", string(attempt.Outcome)),
-		slog.String("status", string(attempt.Status)),
-		slog.Int64("duration_ms", attempt.Duration.Milliseconds()),
+		slog.String("outcome", string(attempt.Result.Outcome)),
+		slog.String("status", string(attempt.Result.Status)),
+		slog.String("action", attempt.Action.String()),
+		slog.Int64("duration_ms", attempt.Result.Duration.Milliseconds()),
 	)
-	if attempt.ProviderStatus != nil {
-		attrs = append(attrs, slog.Int("provider_status", int(*attempt.ProviderStatus)))
+	if attempt.Result.ProviderStatus != nil {
+		attrs = append(attrs, slog.Int("provider_status", int(*attempt.Result.ProviderStatus)))
 	}
-	if attempt.Error != nil {
-		attrs = append(attrs, slog.String("error", *attempt.Error))
+	if attempt.Result.Outcome != notification.OutcomeSuccess {
+		attrs = append(attrs,
+			slog.String("class", attempt.Class.String()),
+			slog.String("reason", attempt.Reason),
+		)
+	}
+	if attempt.Result.Error != nil {
+		attrs = append(attrs, slog.String("error", *attempt.Result.Error))
 	}
 
 	level := slog.LevelInfo
-	if attempt.Outcome != notification.OutcomeSuccess {
+	if attempt.Result.Outcome != notification.OutcomeSuccess {
 		level = slog.LevelWarn
 	}
 	s.logger.Log(ctx, level, "worker delivery attempt", attrs...)

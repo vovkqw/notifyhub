@@ -28,8 +28,6 @@ import (
 	"github.com/vovkqw/notifyhub/internal/worker"
 )
 
-const retryDelay = 5 * time.Second
-
 // consumerTask связывает очередь и её потребителя.
 type consumerTask struct {
 	queue    string
@@ -114,7 +112,7 @@ func run() error {
 
 	service, err := worker.NewService(repository, emailSender, webhookSender, publisher, worker.Config{
 		DeliveryTimeout:  cfg.DeliveryTimeout,
-		RetryDelay:       retryDelay,
+		RetryDelays:      cfg.RetryDelays,
 		WebhookSecretKey: cfg.WebhookSecretKey,
 		Logger:           logger,
 	})
