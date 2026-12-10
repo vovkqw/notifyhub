@@ -1,0 +1,152 @@
+NotifyHub load results
+======================
+
+Дата: 2026-12-10, 18:30-19:00 UTC (21:30-22:00 +03)
+Commit под нагрузкой: 07d92ca (Stage 27; нагрузочный harness добавлен Stage 28)
+Стенд: Apple M5, 10 cores, 16 GiB RAM, macOS 27.2 arm64
+Docker Desktop 29.8.0: 10 CPUs, 7.75 GiB RAM на VM, без per-service CPU limits
+Jaeger: mem_limit 512m; остальные app/infra контейнеры без Docker limits
+Версии: Go 1.27.0, PostgreSQL 17-alpine, RabbitMQ 4.1-management,
+MailHog v1.0.1, Prometheus v3.5.0, Grafana 11.5.0
+ghz: v0.121.0, установлен командой
+  go install github.com/bojand/ghz/cmd/ghz@v0.121.0
+
+Важно: нагрузка и стек работали на одной машине, ghz и Docker Desktop
+конкурировали за CPU и память. Это локальный стенд, не bare metal; цифры
+нельзя переносить на другой hardware без повторного замера.
+
+Методика
+--------
+- API создавался через gRPC CreateNotification с уникальными
+  idempotency_key: ghz подставляет {{.RequestNumber}} и {{newUUID}} в
+  каждом запросе. Статический JSONL не использовался, иначе ghz
+  повторял бы один ключ и измерял idempotency hit, а не create.
+- ghz использует gRPC reflection (GRPC_REFLECTION=true в .env), поэтому
+  отдельный proto/protoset в конфиге не нужен.
+- Create-замеры использовали email + scheduled_at +1h, чтобы outbox не
+  начинал доставку во время замера API; измерялся путь API -> PostgreSQL
+  -> idempotency key -> outbox row.
+- Worker-замеры использовали 1000 webhook-уведомлений, уже лежащих в
+  delivery-очереди; worker был на паузе, затем размораживался. Receiver
+  отвечал 200 с DELAY=10ms. Время считалось по started_at первого и
+  finished_at последнего attempt.
+- Worker benchmark использует pool_max_conns=64. При дефолтном pgxpool
+  max=10 worker зависает на concurrency 16/32: lock-соединение и запросы
+  внутри доставки не должны делить пул.
+- Outbox-замер: worker остановлен, 10000 outbox-событий, batch=100,
+  poll=100ms; измерялось время до published_at IS NOT NULL для всех строк.
+- Backpressure: receiver DELAY=200ms, worker concurrency=8, 1000 webhook.
+- Soak: 100 rps в течение 10 минут, webhook receiver с DELAY=10ms,
+  worker concurrency=8, 60000 уникальных create.
+- Clean DB/queues перед каждым замером; пустые очереди после завершения.
+
+Команды воспроизведения
+-----------------------
+make down-v
+make bench ARGS=create
+make bench ARGS=outbox
+make bench ARGS=worker
+make bench ARGS=backpressure
+make bench ARGS=soak
+
+make bench добавляет $(go env GOPATH)/bin в PATH. Скрипт также можно
+запускать напрямую: bash scripts/load.sh [create|outbox|worker|backpressure|soak|all].
+
+Сырые результаты: bench/ghz-100.txt, bench/ghz-200.txt,
+bench/ghz-soak.txt, bench/outbox.txt, bench/worker-concurrency.txt,
+bench/backpressure.txt, bench/soak.txt.
+
+CreateNotification, gRPC, 2 минуты
+----------------------------------
+target  count   achieved_rps  avg_ms  p50_ms  p95_ms  p99_ms  errors
+100 rps 11999   99.98         3.35    3.42    4.95    6.42    0 (OK 11999)
+200 rps 23999   199.99        2.18    1.70    3.42    8.39    0 (OK 23999)
+
+На 200 rps ошибок нет; p99 вырос с 6.42 до 8.39 ms, p50 снизился
+из-за прогрева/состава запросов. Slowest: 38.89 ms на 100 rps и
+111.53 ms на 200 rps.
+
+Outbox relay
+------------
+Событий: 10000
+Время публикации: 141125 ms (141.1 s)
+Throughput: 70.86 events/s
+Очередь после публикации: 10000 ready, 0 unacked
+Параметры: OUTBOX_BATCH_SIZE=100, OUTBOX_POLL_INTERVAL=100ms
+Worker был остановлен, поэтому это чистый путь claim -> publish -> mark published.
+
+Worker delivery, receiver DELAY=10ms
+------------------------------------
+concurrency  count  elapsed_ms  throughput/s
+8            1000   1497        668.00
+16           1000   766         1305.48
+32           1000   415         2409.64
+
+DLQ: 0. Время включает только окно первого/последнего attempt после
+разморозки worker; очередь была предварительно заполнена 1000 сообщениями.
+При concurrency 32 throughput ниже теоретических 3200/s из-за PostgreSQL,
+advisory lock, commit на attempt и receiver/HTTP overhead.
+
+Backpressure, receiver DELAY=200ms
+----------------------------------
+Уведомлений: 1000
+Worker concurrency: 8
+Время до delivered=1000: 26148 ms
+Max queue ready: 501
+Max queue unacked: 8
+Delivered: 1000
+DLQ: 0
+Потерь и падений worker нет; очередь росла, но полностью дренировалась.
+
+Soak, 100 rps, 10 минут
+-----------------------
+Создано: 60000
+ghz: 60000 OK, 0 errors, 600.01 s, achieved 100.00 rps
+Latency: avg 1.84 ms, p50 1.54 ms, p95 2.54 ms, p99 5.21 ms, slowest 103.86 ms
+Доставлено: 60000
+DLQ: 0
+Delivery drain после окончания create: 167.78 s (общий soak 767.8 s)
+Outbox pending max: 12524 (Prometheus query_range, шаг 10 s)
+Delivery attempts rate max: 81.75/s
+Delivery queue ready max: 9580
+Go memstats alloc_bytes в течение soak:
+  api:    peak 19.72 MB, last 15.48 MB
+  outbox: peak 14.41 MB, last 9.75 MB
+  worker: peak 10.47 MB, last 4.43 MB
+RSS по docker stats до/после:
+  api:    38.73 MiB -> 42.93 MiB
+  outbox: 27.11 MiB -> 34.80 MiB
+  worker: 10.47 MiB -> 29.25 MiB
+RSS вырос, но heap после пика снизился, процессов-перезапусков и DLQ нет;
+за 10 минут признаков неограниченного роста не обнаружено.
+
+Узкое место
+-----------
+1. Outbox relay: 70.86 events/s в изолированном 10k-замере. Во время soak
+   outbox pending достигал 12524, а delivery attempts rate - 81.75/s при
+   create 100 rps. Публикация ограничена последовательным claim/publish/
+   mark published и транзакцией на каждое событие; при глубокой очереди
+   добавляется давление quorum queue. Это главное узкое место end-to-end.
+2. API не является узким местом: 200 rps, p99 8.39 ms, 0 ошибок.
+3. Worker не является узким местом при 100-200 rps: 668/1305/2409/s при
+   concurrency 8/16/32 и receiver delay 10ms.
+4. Backpressure receiver 200ms ожидаемо ограничивает worker: очередь
+   достигала 520 ready, но потерь и DLQ не было.
+5. Default pgxpool max=10 несовместим с worker concurrency 16/32 из-за
+   вложенного получения соединения под advisory lock. В bench override
+   pool_max_conns=64; для production с concurrency >8 нужен явный pool
+   sizing или отказ от вложенного pool acquire.
+
+Оговорки
+--------
+- Все замеры локальные, на Docker Desktop и той же машине, что и ghz.
+  Не сравнивать с bare metal и не считать эти цифры SLA.
+- Create-замеры не включают доставку: notifications были scheduled +1h.
+- Outbox измерялся при остановленном worker, поэтому отражает publication
+  path, а не end-to-end delivery.
+- Worker throughput измерялся после предварительной публикации 1000
+  сообщений в очередь; startup outbox и receiver в это время не входят.
+- DB CPU отдельно не инструментировался: Postgres CPU можно оценить только
+  по общему Docker stats, отдельного exporter для postgres на стенде нет.
+- Soak завершился за 10 минут create + 167.78 s drain; максимум outbox
+  pending 12524 восстановлен из Prometheus, а не из журнала приложения.

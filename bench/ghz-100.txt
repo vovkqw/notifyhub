@@ -1,0 +1,35 @@
+
+Summary:
+  Count:	11999
+  Total:	120.01 s
+  Slowest:	38.89 ms
+  Fastest:	0.74 ms
+  Average:	3.35 ms
+  Requests/sec:	99.98
+
+Response time histogram:
+  0.740  [1]     |
+  4.555  [10410] |∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎∎
+  8.371  [1506]  |∎∎∎∎∎∎
+  12.186 [30]    |
+  16.001 [18]    |
+  19.816 [10]    |
+  23.632 [8]     |
+  27.447 [8]     |
+  31.262 [5]     |
+  35.077 [2]     |
+  38.893 [1]     |
+
+Latency distribution:
+  10 % in 1.45 ms 
+  25 % in 2.48 ms 
+  50 % in 3.42 ms 
+  75 % in 4.21 ms 
+  90 % in 4.67 ms 
+  95 % in 4.95 ms 
+  99 % in 6.42 ms 
+
+Status code distribution:
+  [OK]   11999 responses   
+
+

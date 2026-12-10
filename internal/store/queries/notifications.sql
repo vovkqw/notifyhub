@@ -79,6 +79,27 @@ INSERT INTO notification_attempts (
     sqlc.narg('finished_at')
 ) RETURNING *;
 
+-- name: CreateNotificationAttemptIgnoreConflict :execrows
+INSERT INTO notification_attempts (
+    notification_id,
+    attempt_no,
+    outcome,
+    provider_status,
+    error,
+    duration_ms,
+    started_at,
+    finished_at
+) VALUES (
+    sqlc.arg('notification_id'),
+    sqlc.arg('attempt_no'),
+    sqlc.arg('outcome'),
+    sqlc.narg('provider_status'),
+    sqlc.narg('error'),
+    sqlc.narg('duration_ms'),
+    sqlc.arg('started_at'),
+    sqlc.narg('finished_at')
+) ON CONFLICT (notification_id, attempt_no) DO NOTHING;
+
 -- name: ListNotificationAttempts :many
 SELECT *
 FROM notification_attempts

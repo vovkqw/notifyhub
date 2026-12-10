@@ -31,16 +31,21 @@ func setEnv(t *testing.T, overrides map[string]string) {
 		"RABBITMQ_URL":                "amqp://guest:guest@localhost:5672/",
 		"SMTP_ADDR":                   "localhost:1025",
 		"SMTP_FROM":                   "NotifyHub <no-reply@example.com>",
+		"SMTP_TLS":                    "",
 		"WEBHOOK_SECRET_KEY":          testWebhookSecret(),
 		"WEBHOOK_ALLOW_PRIVATE":       "",
 		"OUTBOX_POLL_INTERVAL":        "",
 		"OUTBOX_BATCH_SIZE":           "",
+		"RETENTION_OUTBOX":            "",
+		"RETENTION_REPLAY_AUDIT":      "",
+		"IDEMPOTENCY_TTL":             "",
 		"WORKER_CONCURRENCY":          "",
 		"WORKER_PREFETCH":             "",
 		"RETRY_DELAYS":                "",
 		"DELIVERY_TIMEOUT":            "",
 		"SHUTDOWN_TIMEOUT":            "",
 		"OTEL_EXPORTER_OTLP_ENDPOINT": "",
+		"OTEL_SAMPLE_RATIO":           "",
 		"LOG_LEVEL":                   "",
 		"LOG_ADD_SOURCE":              "",
 	}
@@ -65,16 +70,21 @@ func TestLoadValid(t *testing.T) {
 		"RABBITMQ_URL":                "amqps://app:secret@mq.example.com:5671/notify",
 		"SMTP_ADDR":                   "smtp.example.com:587",
 		"SMTP_FROM":                   "NotifyHub <notify@example.org>",
+		"SMTP_TLS":                    "starttls",
 		"WEBHOOK_SECRET_KEY":          base64.StdEncoding.EncodeToString(secret),
 		"WEBHOOK_ALLOW_PRIVATE":       "false",
 		"OUTBOX_POLL_INTERVAL":        "250ms",
 		"OUTBOX_BATCH_SIZE":           "100",
+		"RETENTION_OUTBOX":            "72h",
+		"RETENTION_REPLAY_AUDIT":      "720h",
+		"IDEMPOTENCY_TTL":             "12h",
 		"WORKER_CONCURRENCY":          "4",
 		"WORKER_PREFETCH":             "16",
 		"RETRY_DELAYS":                "1s, 2s, 1m",
 		"DELIVERY_TIMEOUT":            "3s",
 		"SHUTDOWN_TIMEOUT":            "20s",
 		"OTEL_EXPORTER_OTLP_ENDPOINT": "http://otel-collector:4317",
+		"OTEL_SAMPLE_RATIO":           "0.25",
 		"LOG_LEVEL":                   "debug",
 		"LOG_ADD_SOURCE":              "true",
 	})
@@ -114,6 +124,9 @@ func TestLoadValid(t *testing.T) {
 	if cfg.SMTPFrom != "NotifyHub <notify@example.org>" {
 		t.Errorf("SMTPFrom = %q, want %q", cfg.SMTPFrom, "NotifyHub <notify@example.org>")
 	}
+	if cfg.SMTPTLS != "starttls" {
+		t.Errorf("SMTPTLS = %q, want %q", cfg.SMTPTLS, "starttls")
+	}
 	if !bytes.Equal(cfg.WebhookSecretKey, secret) {
 		t.Error("WebhookSecretKey does not match the decoded env value")
 	}
@@ -125,6 +138,15 @@ func TestLoadValid(t *testing.T) {
 	}
 	if cfg.OutboxBatchSize != 100 {
 		t.Errorf("OutboxBatchSize = %d, want 100", cfg.OutboxBatchSize)
+	}
+	if cfg.RetentionOutbox != 72*time.Hour {
+		t.Errorf("RetentionOutbox = %v, want 72h", cfg.RetentionOutbox)
+	}
+	if cfg.RetentionReplayAudit != 720*time.Hour {
+		t.Errorf("RetentionReplayAudit = %v, want 720h", cfg.RetentionReplayAudit)
+	}
+	if cfg.IdempotencyTTL != 12*time.Hour {
+		t.Errorf("IdempotencyTTL = %v, want 12h", cfg.IdempotencyTTL)
 	}
 	if cfg.WorkerConcurrency != 4 {
 		t.Errorf("WorkerConcurrency = %d, want 4", cfg.WorkerConcurrency)
@@ -147,6 +169,9 @@ func TestLoadValid(t *testing.T) {
 	}
 	if cfg.OTELExporterEndpoint != "http://otel-collector:4317" {
 		t.Errorf("OTELExporterEndpoint = %q, want %q", cfg.OTELExporterEndpoint, "http://otel-collector:4317")
+	}
+	if cfg.OTELSampleRatio != 0.25 {
+		t.Errorf("OTELSampleRatio = %v, want 0.25", cfg.OTELSampleRatio)
 	}
 	if cfg.LogLevel != "debug" {
 		t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, "debug")
@@ -176,6 +201,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.MetricsAddr != ":9091" {
 		t.Errorf("MetricsAddr = %q, want %q", cfg.MetricsAddr, ":9091")
 	}
+	if cfg.SMTPTLS != "none" {
+		t.Errorf("SMTPTLS = %q, want %q", cfg.SMTPTLS, "none")
+	}
 	if cfg.WebhookAllowPrivate {
 		t.Error("WebhookAllowPrivate = true, want false")
 	}
@@ -184,6 +212,15 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.OutboxBatchSize != 50 {
 		t.Errorf("OutboxBatchSize = %d, want 50", cfg.OutboxBatchSize)
+	}
+	if cfg.RetentionOutbox != 168*time.Hour {
+		t.Errorf("RetentionOutbox = %v, want 168h", cfg.RetentionOutbox)
+	}
+	if cfg.RetentionReplayAudit != 90*24*time.Hour {
+		t.Errorf("RetentionReplayAudit = %v, want 2160h", cfg.RetentionReplayAudit)
+	}
+	if cfg.IdempotencyTTL != 24*time.Hour {
+		t.Errorf("IdempotencyTTL = %v, want 24h", cfg.IdempotencyTTL)
 	}
 	if cfg.WorkerConcurrency != 8 {
 		t.Errorf("WorkerConcurrency = %d, want 8", cfg.WorkerConcurrency)
@@ -207,11 +244,147 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.OTELExporterEndpoint != "" {
 		t.Errorf("OTELExporterEndpoint = %q, want empty", cfg.OTELExporterEndpoint)
 	}
+	if cfg.OTELSampleRatio != 0.1 {
+		t.Errorf("OTELSampleRatio = %v, want 0.1", cfg.OTELSampleRatio)
+	}
 	if cfg.LogLevel != "info" {
 		t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, "info")
 	}
 	if cfg.LogAddSource {
 		t.Error("LogAddSource = true, want false")
+	}
+}
+
+func TestLoadOTELSampleRatio(t *testing.T) {
+	tests := []struct {
+		name   string
+		appEnv string
+		value  string
+		want   float64
+	}{
+		{
+			name:   "dev default",
+			appEnv: "dev",
+			value:  "",
+			want:   1,
+		},
+		{
+			name:   "prod default",
+			appEnv: "prod",
+			value:  "",
+			want:   0.1,
+		},
+		{
+			name:   "staging default",
+			appEnv: "staging",
+			value:  "",
+			want:   0.1,
+		},
+		{
+			name:   "custom",
+			appEnv: "staging",
+			value:  "0.25",
+			want:   0.25,
+		},
+		{
+			name:   "zero",
+			appEnv: "staging",
+			value:  "0",
+			want:   0,
+		},
+		{
+			name:   "one",
+			appEnv: "staging",
+			value:  "1",
+			want:   1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setEnv(t, map[string]string{
+				"APP_ENV":           tt.appEnv,
+				"OTEL_SAMPLE_RATIO": tt.value,
+				"SMTP_TLS":          "tls",
+			})
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.OTELSampleRatio != tt.want {
+				t.Errorf("OTELSampleRatio = %v, want %v", cfg.OTELSampleRatio, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadInvalidOTELSampleRatio(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{
+			name:  "negative",
+			value: "-0.1",
+		},
+		{
+			name:  "above one",
+			value: "1.1",
+		},
+		{
+			name:  "malformed",
+			value: "half",
+		},
+		{
+			name:  "NaN",
+			value: "NaN",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setEnv(t, map[string]string{"OTEL_SAMPLE_RATIO": tt.value})
+			_, err := Load()
+			if err == nil {
+				t.Fatal("Load() error = nil, want error")
+			}
+			if !strings.Contains(err.Error(), "OTEL_SAMPLE_RATIO") {
+				t.Errorf("Load() error = %q, want it to name OTEL_SAMPLE_RATIO", err)
+			}
+		})
+	}
+}
+
+func TestLoadInvalidRetentionReplayAudit(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{
+			name:  "zero",
+			value: "0s",
+		},
+		{
+			name:  "negative",
+			value: "-1h",
+		},
+		{
+			name:  "malformed",
+			value: "90d",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setEnv(t, map[string]string{"RETENTION_REPLAY_AUDIT": tt.value})
+			_, err := Load()
+			if err == nil {
+				t.Fatal("Load() error = nil, want error")
+			}
+			if !strings.Contains(err.Error(), "RETENTION_REPLAY_AUDIT") {
+				t.Errorf("Load() error = %q, want it to name RETENTION_REPLAY_AUDIT", err)
+			}
+		})
 	}
 }
 
@@ -527,6 +700,33 @@ func TestLoadInvalidURLHost(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoadInvalidSMTPTLS(t *testing.T) {
+	t.Run("invalid value", func(t *testing.T) {
+		setEnv(t, map[string]string{"SMTP_TLS": "ssl"})
+		_, err := Load()
+		if err == nil {
+			t.Fatal("Load() error = nil, want error")
+		}
+		if !strings.Contains(err.Error(), "SMTP_TLS") {
+			t.Errorf("Load() error = %q, want it to name SMTP_TLS", err)
+		}
+	})
+
+	t.Run("none in prod", func(t *testing.T) {
+		setEnv(t, map[string]string{"APP_ENV": "prod", "SMTP_TLS": "none"})
+		_, err := Load()
+		if err == nil {
+			t.Fatal("Load() error = nil, want error")
+		}
+		if !strings.Contains(err.Error(), "SMTP_TLS") {
+			t.Errorf("Load() error = %q, want it to name SMTP_TLS", err)
+		}
+		if !strings.Contains(err.Error(), "tls") {
+			t.Errorf("Load() error = %q, want it to require TLS", err)
+		}
+	})
 }
 
 func TestLoadNormalizesLogLevel(t *testing.T) {

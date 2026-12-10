@@ -20,14 +20,24 @@ import (
 	"github.com/vovkqw/notifyhub/internal/api"
 	"github.com/vovkqw/notifyhub/internal/api/gateway"
 	"github.com/vovkqw/notifyhub/internal/config"
+	"github.com/vovkqw/notifyhub/internal/healthcheck"
 	"github.com/vovkqw/notifyhub/internal/notification"
 	"github.com/vovkqw/notifyhub/internal/observability"
 	"github.com/vovkqw/notifyhub/internal/storage/postgres"
 	"github.com/vovkqw/notifyhub/internal/store"
 	"github.com/vovkqw/notifyhub/internal/version"
+	webhookguard "github.com/vovkqw/notifyhub/internal/webhook"
 )
 
 func main() {
+	if handled, err := healthcheck.MaybeRun(os.Args[1:], "HTTP_ADDR", "/healthz"); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -45,6 +55,27 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	tracing, err := observability.InitTracing(ctx, observability.TracingConfig{
+		ServiceName:    "notifyhub-api",
+		ServiceVersion: version.Version,
+		Environment:    cfg.AppEnv,
+		Endpoint:       cfg.OTELExporterEndpoint,
+		SampleRatio:    cfg.OTELSampleRatio,
+		Logger:         logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init tracing: %w", err)
+	}
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if shutdownErr := tracing.Shutdown(shutdownCtx); shutdownErr != nil {
+			logger.Error("shutdown tracing", "error", shutdownErr)
+		}
+	}()
+
+	metrics := observability.NewMetrics()
+
 	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return fmt.Errorf("create database pool: %w", err)
@@ -57,12 +88,18 @@ func run() error {
 	}
 
 	notificationStore := store.NewStore(pool)
-	notificationService := notification.NewService(notificationStore)
+	notificationService := notification.NewService(
+		notificationStore,
+		notification.WithIdempotencyTTL(cfg.IdempotencyTTL),
+		notification.WithMetrics(metrics),
+	)
 
 	webhookEndpointRepository := postgres.NewWebhookEndpointRepository(notificationStore)
+	webhookGuard := webhookguard.NewGuard(cfg.WebhookAllowPrivate, nil, logger)
 	webhookEndpointService, err := notification.NewWebhookEndpointService(
 		webhookEndpointRepository,
 		cfg.WebhookSecretKey,
+		notification.WithWebhookGuard(webhookGuard),
 	)
 	if err != nil {
 		_ = lis.Close()
@@ -74,13 +111,14 @@ func run() error {
 		logger,
 		api.WithNotificationService(notificationService),
 		api.WithWebhookEndpointService(webhookEndpointService),
+		api.WithMetrics(metrics),
 	)
 	if err != nil {
 		_ = lis.Close()
 		return fmt.Errorf("create api server: %w", err)
 	}
 
-	gw, err := gateway.New(ctx, cfg.GRPCAddr, logger)
+	gw, err := gateway.New(ctx, cfg.GRPCAddr, logger, gateway.WithMetrics(metrics))
 	if err != nil {
 		apiSrv.GRPC.Stop()
 		if closeErr := lis.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
@@ -100,7 +138,7 @@ func run() error {
 
 	metricsSrv := &http.Server{
 		Addr:              cfg.MetricsAddr,
-		Handler:           gateway.MetricsHandler(),
+		Handler:           healthcheck.WithMetrics(metrics.Handler()),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,

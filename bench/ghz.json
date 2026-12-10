@@ -1,0 +1,12 @@
+{
+  "host": "localhost:50051",
+  "insecure": true,
+  "call": "notify.v1.NotificationService.CreateNotification",
+  "metadata": {
+    "x-api-key": "dev-api-key-change-me-123456"
+  },
+  "concurrency": 20,
+  "rps": 100,
+  "duration": "2m",
+  "format": "summary"
+}

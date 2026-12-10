@@ -1,0 +1,60 @@
+groups:
+  - name: notifyhub
+    rules:
+      - alert: NotifyHubDLQNotEmpty
+        expr: sum(rabbitmq_queue_messages_ready{queue=~"notify\\.dlq\\..*"}) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NotifyHub DLQ is not empty"
+          description: "Messages are waiting in notify.dlq.* for more than 5 minutes."
+
+      - alert: NotifyHubOutboxLag
+        expr: notifyhub_outbox_oldest_age_seconds > 30
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NotifyHub outbox is lagging"
+          description: "The oldest due outbox event is older than 30 seconds for 5 minutes."
+
+      - alert: NotifyHubDeliveryErrorRate
+        expr: |
+          sum(rate(notifyhub_delivery_attempts_total{outcome!="success"}[5m]))
+          /
+          clamp_min(sum(rate(notifyhub_delivery_attempts_total[5m])), 0.001)
+          > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NotifyHub delivery error rate is high"
+          description: "More than 5% of delivery attempts fail for 10 minutes."
+
+      - alert: NotifyHubQueueBacklog
+        expr: sum(rabbitmq_queue_messages_ready{queue=~"notify\\.delivery\\..*"}) > 1000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NotifyHub delivery queue backlog is large"
+          description: "More than 1000 messages are waiting in notify.delivery.* for 10 minutes."
+
+      - alert: NotifyHubNoConsumers
+        expr: min(rabbitmq_queue_consumers{queue=~"notify\\.delivery\\..*"}) == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "NotifyHub delivery queues have no consumers"
+          description: "At least one notify.delivery.* queue has no consumers for 2 minutes."
+
+      - alert: NotifyHubReconnectStorm
+        expr: increase(notifyhub_broker_reconnects_total[10m]) > 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NotifyHub broker reconnect storm"
+          description: "Workers or outbox reconnected to RabbitMQ more than 3 times in 10 minutes."

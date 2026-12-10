@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/vovkqw/notifyhub/internal/observability"
 )
 
 const maxBodyBytes int64 = 1 << 20
@@ -37,6 +38,22 @@ func requestIDMiddleware(next http.Handler) http.Handler {
 		r.Header.Set("X-Request-ID", requestID)
 		ctx := context.WithValue(r.Context(), requestIDContextKey{}, requestID)
 		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// metricsMiddleware фиксирует метод, код ответа и длительность HTTP-запроса.
+// Метки содержат только метод и код, без пути, маршрута и ID.
+func metricsMiddleware(metrics *observability.Metrics, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started := time.Now()
+		recorder := &statusRecorder{ResponseWriter: w}
+		next.ServeHTTP(recorder, r)
+
+		status := recorder.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		metrics.ObserveHTTP(r.Method, strconv.Itoa(status), time.Since(started))
 	})
 }
 
@@ -106,7 +123,11 @@ func bodyLimitMiddleware(next http.Handler) http.Handler {
 
 // rateLimitMiddleware ограничивает только трафик /v1/. Health, readiness,
 // metrics и неизвестные не-API пути не лимитируются.
-func rateLimitMiddleware(limiter *keyedRateLimiter, next http.Handler) http.Handler {
+func rateLimitMiddleware(
+	limiter *keyedRateLimiter,
+	metrics *observability.Metrics,
+	next http.Handler,
+) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/v1/") {
 			next.ServeHTTP(w, r)
@@ -115,6 +136,7 @@ func rateLimitMiddleware(limiter *keyedRateLimiter, next http.Handler) http.Hand
 
 		allowed, retryAfter := limiter.allow(r.Header.Get("X-API-Key"), time.Now())
 		if !allowed {
+			metrics.IncRateLimited()
 			seconds := int(math.Ceil(retryAfter.Seconds()))
 			if seconds < 1 {
 				seconds = 1

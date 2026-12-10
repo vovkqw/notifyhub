@@ -10,12 +10,16 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	notifyv1 "github.com/vovkqw/notifyhub/gen/notify/v1"
+	"github.com/vovkqw/notifyhub/internal/observability"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -349,6 +353,70 @@ func TestRateLimit(t *testing.T) {
 	}
 }
 
+func TestHTTPMetricsRecordsMethodAndCode(t *testing.T) {
+	env := newTestEnv(t, 1000, 1000)
+
+	created := env.request(t, http.MethodPost, "/v1/notifications",
+		`{"email":{"address":"user@example.com"}}`,
+		map[string]string{"X-API-Key": "test-key"})
+	if created.Code != http.StatusAccepted {
+		t.Fatalf("create status = %d, want 202; body = %s", created.Code, created.Body.String())
+	}
+
+	missing := env.request(t, http.MethodGet, "/v1/does-not-exist", "",
+		map[string]string{"X-API-Key": "test-key"})
+	if missing.Code != http.StatusNotFound {
+		t.Fatalf("missing status = %d, want 404; body = %s", missing.Code, missing.Body.String())
+	}
+
+	families := gatewayMetricFamilies(t, env.metrics.Registry())
+	requests := families["notifyhub_http_requests_total"]
+	if requests == nil {
+		t.Fatal("notifyhub_http_requests_total not found")
+	}
+	assertGatewayCounter(t, requests, map[string]string{"method": "POST", "code": "202"}, 1)
+	assertGatewayCounter(t, requests, map[string]string{"method": "GET", "code": "404"}, 1)
+
+	duration := families["notifyhub_http_request_duration_seconds"]
+	if duration == nil {
+		t.Fatal("notifyhub_http_request_duration_seconds not found")
+	}
+	post := gatewayFindMetric(t, duration, map[string]string{"method": "POST"})
+	if got := post.GetHistogram().GetSampleCount(); got != 1 {
+		t.Errorf("POST duration sample count = %d, want 1", got)
+	}
+	assertGatewayLabelNames(t, requests, "code", "method")
+	assertGatewayLabelNames(t, duration, "method")
+}
+
+func TestRateLimitMetrics(t *testing.T) {
+	env := newTestEnv(t, 1, 1)
+
+	first := env.request(t, http.MethodGet, "/v1/notifications", "",
+		map[string]string{"X-API-Key": "key-a"})
+	if first.Code != http.StatusOK {
+		t.Fatalf("first status = %d, want 200; body = %s", first.Code, first.Body.String())
+	}
+
+	limited := env.request(t, http.MethodGet, "/v1/notifications", "",
+		map[string]string{"X-API-Key": "key-a"})
+	if limited.Code != http.StatusTooManyRequests {
+		t.Fatalf("second status = %d, want 429; body = %s", limited.Code, limited.Body.String())
+	}
+
+	families := gatewayMetricFamilies(t, env.metrics.Registry())
+	rateLimited := gatewayFindMetric(t, families["notifyhub_rate_limited_total"], nil)
+	if got := rateLimited.GetCounter().GetValue(); got != 1 {
+		t.Errorf("rate limited counter = %v, want 1", got)
+	}
+
+	requests := families["notifyhub_http_requests_total"]
+	if requests == nil {
+		t.Fatal("notifyhub_http_requests_total not found")
+	}
+	assertGatewayCounter(t, requests, map[string]string{"method": "GET", "code": "429"}, 1)
+}
+
 func TestBodyLimit(t *testing.T) {
 	env := newTestEnv(t, 1000, 1000)
 
@@ -399,7 +467,10 @@ func TestHealthAndReadiness(t *testing.T) {
 
 func TestMetricsHandler(t *testing.T) {
 	rec := httptest.NewRecorder()
-	MetricsHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	observability.NewMetrics().Handler().ServeHTTP(
+		rec,
+		httptest.NewRequest(http.MethodGet, "/metrics", nil),
+	)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
@@ -472,6 +543,7 @@ type testEnv struct {
 	handler http.Handler
 	state   *fakeState
 	logs    *bytes.Buffer
+	metrics *observability.Metrics
 }
 
 func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
@@ -503,7 +575,8 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	gw, err := newGateway(ctx, listener.Addr().String(), logger, rps, burst)
+	metrics := observability.NewMetrics()
+	gw, err := newGateway(ctx, listener.Addr().String(), logger, rps, burst, WithMetrics(metrics))
 	if err != nil {
 		t.Fatalf("new gateway: %v", err)
 	}
@@ -513,7 +586,7 @@ func newTestEnv(t *testing.T, rps float64, burst int) *testEnv {
 		}
 	})
 
-	return &testEnv{handler: gw.Handler, state: state, logs: &logs}
+	return &testEnv{handler: gw.Handler, state: state, logs: &logs, metrics: metrics}
 }
 
 func (e *testEnv) request(
@@ -678,4 +751,71 @@ func TestRequestIDMiddlewarePropagatesGeneratedID(t *testing.T) {
 	if responseID := rec.Header().Get("X-Request-ID"); responseID != got {
 		t.Fatalf("request header %q != response header %q", got, responseID)
 	}
+}
+
+func gatewayMetricFamilies(t *testing.T, registry prometheus.Gatherer) map[string]*dto.MetricFamily {
+	t.Helper()
+
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	result := make(map[string]*dto.MetricFamily, len(families))
+	for _, family := range families {
+		result[family.GetName()] = family
+	}
+	return result
+}
+
+func gatewayFindMetric(t *testing.T, family *dto.MetricFamily, labels map[string]string) *dto.Metric {
+	t.Helper()
+
+	if family == nil {
+		t.Fatal("metric family not found")
+	}
+	for _, metric := range family.GetMetric() {
+		if gatewayLabelsEqual(metric.GetLabel(), labels) {
+			return metric
+		}
+	}
+	t.Fatalf("metric %q with labels %v not found", family.GetName(), labels)
+	return nil
+}
+
+func assertGatewayCounter(t *testing.T, family *dto.MetricFamily, labels map[string]string, want float64) {
+	t.Helper()
+
+	metric := gatewayFindMetric(t, family, labels)
+	if got := metric.GetCounter().GetValue(); got != want {
+		t.Errorf("metric %q%v = %v, want %v", family.GetName(), labels, got, want)
+	}
+}
+
+func assertGatewayLabelNames(t *testing.T, family *dto.MetricFamily, want ...string) {
+	t.Helper()
+
+	slices.Sort(want)
+	for _, metric := range family.GetMetric() {
+		names := make([]string, 0, len(metric.GetLabel()))
+		for _, pair := range metric.GetLabel() {
+			names = append(names, pair.GetName())
+		}
+		slices.Sort(names)
+		if !slices.Equal(names, want) {
+			t.Fatalf("metric %q labels = %v, want %v", family.GetName(), names, want)
+		}
+	}
+}
+
+func gatewayLabelsEqual(pairs []*dto.LabelPair, want map[string]string) bool {
+	if len(pairs) != len(want) {
+		return false
+	}
+	for _, pair := range pairs {
+		value, ok := want[pair.GetName()]
+		if !ok || value != pair.GetValue() {
+			return false
+		}
+	}
+	return true
 }

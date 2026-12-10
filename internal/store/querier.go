@@ -12,14 +12,19 @@ import (
 
 type Querier interface {
 	CancelNotification(ctx context.Context, id pgtype.UUID) (Notification, error)
+	ClaimOutbox(ctx context.Context, arg ClaimOutboxParams) ([]Outbox, error)
+	CountPendingOutbox(ctx context.Context) (int64, error)
 	CountWebhookEndpoints(ctx context.Context) (int64, error)
 	CreateIdempotencyKey(ctx context.Context, arg CreateIdempotencyKeyParams) (IdempotencyKey, error)
 	CreateNotification(ctx context.Context, arg CreateNotificationParams) (Notification, error)
 	CreateNotificationAttempt(ctx context.Context, arg CreateNotificationAttemptParams) (NotificationAttempt, error)
+	CreateNotificationAttemptIgnoreConflict(ctx context.Context, arg CreateNotificationAttemptIgnoreConflictParams) (int64, error)
 	CreateOutboxEvent(ctx context.Context, arg CreateOutboxEventParams) (Outbox, error)
+	CreateReplayAudit(ctx context.Context, arg CreateReplayAuditParams) error
 	CreateWebhookEndpoint(ctx context.Context, arg CreateWebhookEndpointParams) (WebhookEndpoint, error)
 	DeleteExpiredIdempotencyKeys(ctx context.Context) (int64, error)
 	DeletePublishedOutboxBefore(ctx context.Context, before pgtype.Timestamptz) (int64, error)
+	DeleteReplayAuditBefore(ctx context.Context, before pgtype.Timestamptz) (int64, error)
 	DisableWebhookEndpoint(ctx context.Context, id pgtype.UUID) (WebhookEndpoint, error)
 	GetIdempotencyKey(ctx context.Context, key string) (IdempotencyKey, error)
 	GetNotification(ctx context.Context, id pgtype.UUID) (Notification, error)
@@ -28,10 +33,14 @@ type Querier interface {
 	ListNotificationAttempts(ctx context.Context, notificationID pgtype.UUID) ([]NotificationAttempt, error)
 	ListNotifications(ctx context.Context, arg ListNotificationsParams) ([]Notification, error)
 	ListWebhookEndpoints(ctx context.Context) ([]WebhookEndpoint, error)
-	LockDueOutbox(ctx context.Context, batchSize int32) ([]Outbox, error)
 	LockWebhookEndpointsLimit(ctx context.Context) error
+	MarkNotificationPending(ctx context.Context, id pgtype.UUID) (int64, error)
 	MarkOutboxFailed(ctx context.Context, arg MarkOutboxFailedParams) (int64, error)
 	MarkOutboxPublished(ctx context.Context, id int64) (int64, error)
+	OldestDueOutboxAgeSeconds(ctx context.Context) (float64, error)
+	ReleaseStaleOutboxClaims(ctx context.Context, staleBefore pgtype.Timestamptz) (int64, error)
+	ResetNotificationForReplay(ctx context.Context, id pgtype.UUID) (ResetNotificationForReplayRow, error)
+	TryOutboxJanitorLock(ctx context.Context) (bool, error)
 	UpdateNotificationResult(ctx context.Context, arg UpdateNotificationResultParams) (int64, error)
 }
 

@@ -7,6 +7,14 @@ networks:
 volumes:
   pg_data:
   rabbit_data:
+  prom_data:
+  grafana_data:
+
+x-app-environment: &app-environment
+  DATABASE_URL: postgres://notifyhub:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/notifyhub?sslmode=disable
+  RABBITMQ_URL: amqp://${RABBITMQ_USER:-notifyhub}:${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}@rabbitmq:5672/
+  SMTP_ADDR: mailhog:1025
+  OTEL_EXPORTER_OTLP_ENDPOINT: jaeger:4317
 
 services:
   postgres:
@@ -62,6 +70,195 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    networks:
+      - notifyhub
+
+  webhook-receiver:
+    image: golang:1.27-alpine
+    container_name: notifyhub-webhook-receiver
+    profiles: ["demo"]
+    working_dir: /src
+    volumes:
+      - ..:/src:ro
+    command: go run ./tools/webhook-receiver
+    environment:
+      PORT: "8088"
+      SECRET: ${WEBHOOK_RECEIVER_SECRET:-}
+      STATUS: ${WEBHOOK_RECEIVER_STATUS:-200}
+      DELAY: ${WEBHOOK_RECEIVER_DELAY:-0s}
+    ports:
+      - "8090:8088"
+    networks:
+      - notifyhub
+
+  migrate:
+    build:
+      context: ..
+      target: migrate
+    image: notifyhub-migrate:dev
+    container_name: notifyhub-migrate
+    env_file:
+      - ../.env
+    environment:
+      <<: *app-environment
+    command: ["up"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - notifyhub
+
+  api:
+    build:
+      context: ..
+      target: api
+    image: notifyhub-api:dev
+    container_name: notifyhub-api
+    env_file:
+      - ../.env
+    environment:
+      <<: *app-environment
+      METRICS_ADDR: ":9091"
+    ports:
+      - "8081:8081"
+      - "50051:50051"
+      - "9191:9091"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "/api", "-healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+    stop_grace_period: 20s
+    restart: unless-stopped
+    networks:
+      - notifyhub
+
+  outbox:
+    build:
+      context: ..
+      target: outbox
+    image: notifyhub-outbox:dev
+    container_name: notifyhub-outbox
+    env_file:
+      - ../.env
+    environment:
+      <<: *app-environment
+      METRICS_ADDR: ":9092"
+    ports:
+      - "9192:9092"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "/outbox", "-healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+    stop_grace_period: 20s
+    restart: unless-stopped
+    networks:
+      - notifyhub
+
+  worker:
+    build:
+      context: ..
+      target: worker
+    image: notifyhub-worker:dev
+    container_name: notifyhub-worker
+    env_file:
+      - ../.env
+    environment:
+      <<: *app-environment
+      METRICS_ADDR: ":9093"
+    ports:
+      - "9193:9093"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      mailhog:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "/worker", "-healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+    stop_grace_period: 20s
+    restart: unless-stopped
+    networks:
+      - notifyhub
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    container_name: notifyhub-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prom_data:/prometheus
+    ports:
+      - "9090:9090"
+    depends_on:
+      api:
+        condition: service_healthy
+      outbox:
+        condition: service_healthy
+      worker:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9090/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - notifyhub
+
+  grafana:
+    image: grafana/grafana:11.5.0
+    container_name: notifyhub-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/notifyhub.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
     networks:
       - notifyhub
 

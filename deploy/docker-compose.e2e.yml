@@ -1,0 +1,26 @@
+services:
+  api:
+    environment:
+      WEBHOOK_ALLOW_PRIVATE: "true"
+
+  outbox:
+    environment:
+      OUTBOX_POLL_INTERVAL: "200ms"
+      RETRY_DELAYS: "1s,2s,3s,4s"
+
+  worker:
+    environment:
+      WEBHOOK_ALLOW_PRIVATE: "true"
+      RETRY_DELAYS: "1s,2s,3s,4s"
+      WORKER_CONCURRENCY: "2"
+      DELIVERY_TIMEOUT: "5s"
+
+  webhook-receiver:
+    environment:
+      DEDUP: "false"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8088/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 20s

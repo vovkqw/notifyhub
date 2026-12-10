@@ -58,6 +58,18 @@ type Outbox struct {
 	Attempts      int32              `json:"attempts"`
 	LastError     pgtype.Text        `json:"last_error"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	ClaimedAt     pgtype.Timestamptz `json:"claimed_at"`
+	ClaimedBy     pgtype.Text        `json:"claimed_by"`
+}
+
+type ReplayAudit struct {
+	ID                int64              `json:"id"`
+	NotificationID    pgtype.UUID        `json:"notification_id"`
+	OriginalMessageID pgtype.UUID        `json:"original_message_id"`
+	NewMessageID      pgtype.UUID        `json:"new_message_id"`
+	Actor             string             `json:"actor"`
+	Reason            string             `json:"reason"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 }
 
 type Template struct {

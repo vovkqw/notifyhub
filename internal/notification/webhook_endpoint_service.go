@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/url"
 	"strings"
 	"unicode/utf8"
@@ -14,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/vovkqw/notifyhub/internal/secretbox"
+	webhookguard "github.com/vovkqw/notifyhub/internal/webhook"
 )
 
 const (
@@ -46,10 +48,27 @@ type WebhookEndpointService struct {
 	repo   WebhookEndpointRepository
 	key    []byte
 	random io.Reader
+	guard  *webhookguard.Guard
+}
+
+// WebhookEndpointOption настраивает WebhookEndpointService.
+type WebhookEndpointOption func(*WebhookEndpointService)
+
+// WithWebhookGuard задаёт guard для проверки адресов webhook endpoint'ов.
+func WithWebhookGuard(guard *webhookguard.Guard) WebhookEndpointOption {
+	return func(service *WebhookEndpointService) {
+		if guard != nil {
+			service.guard = guard
+		}
+	}
 }
 
 // NewWebhookEndpointService собирает сервис поверх репозитория и ключа шифрования.
-func NewWebhookEndpointService(repo WebhookEndpointRepository, key []byte) (*WebhookEndpointService, error) {
+func NewWebhookEndpointService(
+	repo WebhookEndpointRepository,
+	key []byte,
+	options ...WebhookEndpointOption,
+) (*WebhookEndpointService, error) {
 	if repo == nil {
 		return nil, errors.New("notification: webhook endpoint repository is nil")
 	}
@@ -63,11 +82,19 @@ func NewWebhookEndpointService(repo WebhookEndpointRepository, key []byte) (*Web
 	keyCopy := make([]byte, len(key))
 	copy(keyCopy, key)
 
-	return &WebhookEndpointService{
+	service := &WebhookEndpointService{
 		repo:   repo,
 		key:    keyCopy,
 		random: rand.Reader,
-	}, nil
+		guard:  webhookguard.NewGuard(false, nil, slog.New(slog.DiscardHandler)),
+	}
+	for _, option := range options {
+		if option != nil {
+			option(service)
+		}
+	}
+
+	return service, nil
 }
 
 // Create проверяет URL, генерирует секрет подписи и сохраняет endpoint.
@@ -76,6 +103,9 @@ func (s *WebhookEndpointService) Create(ctx context.Context, rawURL string) (Cre
 	normalizedURL, err := normalizeWebhookEndpointURL(rawURL)
 	if err != nil {
 		return CreateWebhookEndpointResult{}, err
+	}
+	if err := s.guard.ValidateURL(normalizedURL); err != nil {
+		return CreateWebhookEndpointResult{}, fmt.Errorf("%w: %w", ErrInvalidArgument, err)
 	}
 
 	secretBytes := make([]byte, webhookEndpointSecretSize)

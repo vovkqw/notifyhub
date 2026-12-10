@@ -16,8 +16,11 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
+	"github.com/vovkqw/notifyhub/internal/observability"
 	"github.com/vovkqw/notifyhub/internal/store"
 )
 
@@ -27,11 +30,16 @@ const (
 	maxPayloadBytes         = 32768
 	maxScheduleAhead        = 30 * 24 * time.Hour
 	scheduledThreshold      = time.Second
-	idempotencyTTL          = 24 * time.Hour
-	uniqueViolationCode     = "23505"
 	defaultPageSize         = 20
 	maxPageSize             = 100
+	uniqueViolationCode     = "23505"
 )
+
+// defaultIdempotencyTTL - срок жизни ключа идемпотентности по умолчанию.
+const defaultIdempotencyTTL = 24 * time.Hour
+
+// tracerName - имя инструментария сервиса уведомлений.
+const tracerName = "github.com/vovkqw/notifyhub/internal/notification"
 
 // CreateInput - проверенный входной объект домена для создания уведомления.
 type CreateInput struct {
@@ -45,33 +53,82 @@ type CreateInput struct {
 
 // Service реализует создание уведомлений и правила идемпотентности.
 type Service struct {
-	store *store.Store
-	now   func() time.Time
+	store          *store.Store
+	now            func() time.Time
+	idempotencyTTL time.Duration
+	metrics        *observability.Metrics
+}
+
+// Option настраивает Service при создании.
+type Option func(*Service)
+
+// WithIdempotencyTTL задаёт срок жизни ключа идемпотентности.
+// Неположительное значение игнорируется.
+func WithIdempotencyTTL(ttl time.Duration) Option {
+	return func(s *Service) {
+		if ttl > 0 {
+			s.idempotencyTTL = ttl
+		}
+	}
+}
+
+// WithMetrics задаёт метрики создания уведомлений и идемпотентности.
+func WithMetrics(metrics *observability.Metrics) Option {
+	return func(s *Service) {
+		s.metrics = metrics
+	}
 }
 
 // NewService собирает Service поверх s.
-func NewService(s *store.Store) *Service {
-	return &Service{store: s, now: time.Now}
+func NewService(s *store.Store, opts ...Option) *Service {
+	service := &Service{
+		store:          s,
+		now:            time.Now,
+		idempotencyTTL: defaultIdempotencyTTL,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(service)
+		}
+	}
+	return service
 }
 
 // Create валидирует запрос, определяет target и атомарно сохраняет уведомление,
 // его idempotency key и первое outbox-событие delivery.
 // Повтор ключа с тем же запросом возвращает исходное уведомление; тот же ключ
 // с другим запросом даёт ErrIdempotencyConflict.
-func (s *Service) Create(ctx context.Context, in CreateInput) (Notification, error) {
+func (s *Service) Create(ctx context.Context, in CreateInput) (result Notification, err error) {
+	ctx, span := otel.Tracer(tracerName).Start(
+		ctx,
+		"notification.create",
+		trace.WithSpanKind(trace.SpanKindInternal),
+	)
+	defer func() {
+		if result.ID != uuid.Nil {
+			span.SetAttributes(attribute.String("notification.id", result.ID.String()))
+		}
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
 	now := s.now().UTC()
 
 	plan, err := buildCreatePlan(in, now)
 	if err != nil {
 		return Notification{}, err
 	}
+	span.SetAttributes(attribute.String("notification.channel", string(plan.channel)))
 	if err := s.validateTarget(ctx, plan); err != nil {
 		return Notification{}, err
 	}
 
 	messageID := uuid.New()
-	expiresAt := now.Add(idempotencyTTL)
-	traceParent := traceParentFromContext(ctx)
+	expiresAt := now.Add(s.idempotencyTTL)
+	traceParent := observability.TraceparentFromContext(ctx)
 
 	var created store.Notification
 	err = s.store.WithTx(ctx, func(q *store.Queries) error {
@@ -130,6 +187,9 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Notification, err
 	if err != nil {
 		return s.resolveCreateError(ctx, in.IdempotencyKey, plan.requestHash, err)
 	}
+
+	s.metrics.IncIdempotency("miss")
+	s.metrics.IncNotificationCreated(string(plan.channel), string(plan.status))
 
 	return notificationFromStore(created), nil
 }
@@ -455,6 +515,8 @@ func (s *Service) resolveCreateError(ctx context.Context, key string, requestHas
 	}
 
 	if !bytes.Equal(existing.RequestHash, requestHash) {
+		s.metrics.IncIdempotency("conflict")
+
 		return Notification{}, fmt.Errorf("create notification: %w", ErrIdempotencyConflict)
 	}
 
@@ -462,6 +524,8 @@ func (s *Service) resolveCreateError(ctx context.Context, key string, requestHas
 	if err != nil {
 		return Notification{}, fmt.Errorf("get notification after idempotent replay: %w", err)
 	}
+
+	s.metrics.IncIdempotency("hit")
 
 	return notificationFromStore(row), nil
 }
@@ -512,13 +576,6 @@ type deliveryPayload struct {
 	NotificationID uuid.UUID `json:"notification_id"`
 	Channel        Channel   `json:"channel"`
 	Attempt        int       `json:"attempt"`
-}
-
-func traceParentFromContext(ctx context.Context) string {
-	carrier := propagation.MapCarrier{}
-	otel.GetTextMapPropagator().Inject(ctx, carrier)
-
-	return carrier["traceparent"]
 }
 
 func isUniqueViolation(err error) bool {

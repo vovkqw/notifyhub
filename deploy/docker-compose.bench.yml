@@ -1,0 +1,27 @@
+services:
+  api:
+    environment:
+      WEBHOOK_ALLOW_PRIVATE: "true"
+
+  outbox:
+    environment:
+      OUTBOX_POLL_INTERVAL: "100ms"
+      OUTBOX_BATCH_SIZE: "100"
+
+  worker:
+    environment:
+      WEBHOOK_ALLOW_PRIVATE: "true"
+      WORKER_CONCURRENCY: "${BENCH_WORKER_CONCURRENCY:-8}"
+      # Lock-соединение и запросы внутри доставки не должны делить пул.
+      DATABASE_URL: "postgres://notifyhub:${POSTGRES_PASSWORD:-notifyhub}@postgres:5432/notifyhub?sslmode=disable&pool_max_conns=64"
+
+  webhook-receiver:
+    environment:
+      DELAY: "${BENCH_RECEIVER_DELAY:-10ms}"
+      DEDUP: "false"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8088/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 20s

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 const readinessTimeout = 500 * time.Millisecond
@@ -33,11 +32,6 @@ func ReadyHandler(pool *pgxpool.Pool) http.Handler {
 		}
 		writeJSON(w, http.StatusOK, `{"status":"ok"}`)
 	})
-}
-
-// MetricsHandler отдаёт метрики Prometheus из реестра по умолчанию.
-func MetricsHandler() http.Handler {
-	return promhttp.Handler()
 }
 
 func writeJSON(w http.ResponseWriter, statusCode int, body string) {

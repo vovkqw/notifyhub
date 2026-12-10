@@ -1,0 +1,6 @@
+count=10000
+elapsed_ms=141125
+queue_ready=10000
+queue_unacked=0
+outbox_batch_size=100
+outbox_poll_interval=100ms

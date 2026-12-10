@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/mail"
 	"net/url"
@@ -15,18 +16,23 @@ import (
 )
 
 const (
-	defaultAppEnv          = "prod"
-	defaultHTTPAddr        = ":8080"
-	defaultGRPCAddr        = ":50051"
-	defaultMetricsAddr     = ":9091"
-	defaultRetryDelays     = "5s,30s,2m,10m"
-	defaultLogLevel        = "info"
-	defaultPollInterval    = time.Second
-	defaultOutboxBatch     = 50
-	defaultConcurrency     = 8
-	defaultPrefetch        = 8
-	defaultDeliveryTimeout = 15 * time.Second
-	defaultShutdownTimeout = 15 * time.Second
+	defaultAppEnv               = "prod"
+	defaultHTTPAddr             = ":8080"
+	defaultGRPCAddr             = ":50051"
+	defaultMetricsAddr          = ":9091"
+	defaultRetryDelays          = "5s,30s,2m,10m"
+	defaultLogLevel             = "info"
+	defaultPollInterval         = time.Second
+	defaultOutboxBatch          = 50
+	defaultConcurrency          = 8
+	defaultPrefetch             = 8
+	defaultDeliveryTimeout      = 15 * time.Second
+	defaultShutdownTimeout      = 15 * time.Second
+	defaultRetention            = 168 * time.Hour
+	defaultRetentionReplayAudit = 90 * 24 * time.Hour
+	defaultIdempotencyTTL       = 24 * time.Hour
+	defaultSampleRatio          = 0.1
+	defaultDevSampleRatio       = 1.0
 )
 
 // Config описывает проверенную конфигурацию времени выполнения.
@@ -41,10 +47,14 @@ type Config struct {
 	RabbitMQURL          string
 	SMTPAddr             string
 	SMTPFrom             string
+	SMTPTLS              string
 	WebhookSecretKey     []byte
 	WebhookAllowPrivate  bool
 	OutboxPollInterval   time.Duration
 	OutboxBatchSize      int
+	RetentionOutbox      time.Duration
+	RetentionReplayAudit time.Duration
+	IdempotencyTTL       time.Duration
 	WorkerConcurrency    int
 	WorkerPrefetch       int
 	RetryDelays          []time.Duration
@@ -52,6 +62,7 @@ type Config struct {
 	DeliveryTimeout      time.Duration
 	ShutdownTimeout      time.Duration
 	OTELExporterEndpoint string
+	OTELSampleRatio      float64
 	LogLevel             string
 	LogAddSource         bool
 }
@@ -113,6 +124,17 @@ func Load() (Config, error) {
 	add(err)
 	cfg.SMTPFrom = smtpFrom
 
+	cfg.SMTPTLS = strings.ToLower(strings.TrimSpace(getenv("SMTP_TLS", "none")))
+	switch cfg.SMTPTLS {
+	case "none", "starttls", "tls":
+	default:
+		add(errors.New("SMTP_TLS: must be one of: none, starttls, tls"))
+	}
+	// В prod открытая передача писем запрещена, TLS обязателен.
+	if cfg.SMTPTLS == "none" && cfg.AppEnv == "prod" {
+		add(errors.New("SMTP_TLS: must be starttls or tls when APP_ENV=prod"))
+	}
+
 	webhookSecret, err := webhookSecretKey()
 	add(err)
 	cfg.WebhookSecretKey = webhookSecret
@@ -130,6 +152,15 @@ func Load() (Config, error) {
 	add(err)
 
 	cfg.OutboxBatchSize, err = positiveInt("OUTBOX_BATCH_SIZE", defaultOutboxBatch)
+	add(err)
+
+	cfg.RetentionOutbox, err = positiveDuration("RETENTION_OUTBOX", defaultRetention)
+	add(err)
+
+	cfg.RetentionReplayAudit, err = positiveDuration("RETENTION_REPLAY_AUDIT", defaultRetentionReplayAudit)
+	add(err)
+
+	cfg.IdempotencyTTL, err = positiveDuration("IDEMPOTENCY_TTL", defaultIdempotencyTTL)
 	add(err)
 
 	cfg.WorkerConcurrency, err = positiveInt("WORKER_CONCURRENCY", defaultConcurrency)
@@ -151,6 +182,13 @@ func Load() (Config, error) {
 	add(err)
 
 	cfg.OTELExporterEndpoint = getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+
+	sampleRatioDefault := defaultSampleRatio
+	if cfg.AppEnv == "dev" {
+		sampleRatioDefault = defaultDevSampleRatio
+	}
+	cfg.OTELSampleRatio, err = ratioEnv("OTEL_SAMPLE_RATIO", sampleRatioDefault)
+	add(err)
 
 	cfg.LogLevel = strings.ToLower(strings.TrimSpace(getenv("LOG_LEVEL", defaultLogLevel)))
 	switch cfg.LogLevel {
@@ -269,6 +307,21 @@ func boolEnv(name string, fallback bool) (bool, error) {
 	value, err := strconv.ParseBool(raw)
 	if err != nil {
 		return false, fmt.Errorf("%s: parse bool: %w", name, err)
+	}
+	return value, nil
+}
+
+func ratioEnv(name string, fallback float64) (float64, error) {
+	raw := strings.TrimSpace(getenv(name, ""))
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s: parse float: %w", name, err)
+	}
+	if math.IsNaN(value) || value < 0 || value > 1 {
+		return 0, fmt.Errorf("%s: must be between 0 and 1", name)
 	}
 	return value, nil
 }

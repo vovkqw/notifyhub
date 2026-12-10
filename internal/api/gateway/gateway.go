@@ -12,6 +12,9 @@ import (
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	notifyv1 "github.com/vovkqw/notifyhub/gen/notify/v1"
+	"github.com/vovkqw/notifyhub/internal/observability"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -31,9 +34,23 @@ type Gateway struct {
 	conn *grpc.ClientConn
 }
 
+// Option настраивает Gateway при создании.
+type Option func(*gatewayOptions)
+
+type gatewayOptions struct {
+	metrics *observability.Metrics
+}
+
+// WithMetrics задаёт метрики HTTP-запросов и ограничителя частоты.
+func WithMetrics(metrics *observability.Metrics) Option {
+	return func(options *gatewayOptions) {
+		options.metrics = metrics
+	}
+}
+
 // New подключается к gRPC-endpoint и собирает HTTP-шлюз.
-func New(ctx context.Context, grpcEndpoint string, logger *slog.Logger) (*Gateway, error) {
-	return newGateway(ctx, grpcEndpoint, logger, defaultRateRPS, defaultRateBurst)
+func New(ctx context.Context, grpcEndpoint string, logger *slog.Logger, opts ...Option) (*Gateway, error) {
+	return newGateway(ctx, grpcEndpoint, logger, defaultRateRPS, defaultRateBurst, opts...)
 }
 
 // newGateway - общий конструктор: тесты через него задают маленький rate limit,
@@ -44,14 +61,23 @@ func newGateway(
 	logger *slog.Logger,
 	rps float64,
 	burst int,
+	opts ...Option,
 ) (*Gateway, error) {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
 
+	var options gatewayOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&options)
+		}
+	}
+
 	conn, err := grpc.NewClient(
 		normalizeEndpoint(grpcEndpoint),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create grpc client: %w", err)
@@ -83,11 +109,13 @@ func newGateway(
 	}
 
 	var handler http.Handler = mux
-	handler = rateLimitMiddleware(newKeyedRateLimiter(rps, burst), handler)
+	handler = rateLimitMiddleware(newKeyedRateLimiter(rps, burst), options.metrics, handler)
 	handler = bodyLimitMiddleware(handler)
 	handler = recoveryMiddleware(logger, handler)
 	handler = loggingMiddleware(logger, handler)
 	handler = requestIDMiddleware(handler)
+	handler = otelhttp.NewHandler(handler, "http.gateway")
+	handler = metricsMiddleware(options.metrics, handler)
 
 	return &Gateway{Handler: handler, conn: conn}, nil
 }

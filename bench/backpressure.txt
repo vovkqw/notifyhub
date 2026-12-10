@@ -1,0 +1,8 @@
+count=1000
+receiver_delay=200ms
+worker_concurrency=8
+elapsed_ms=26148
+max_queue_ready=501
+max_queue_unacked=8
+delivered=1000
+dlq=0

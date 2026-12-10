@@ -162,6 +162,56 @@ func (q *Queries) CreateNotificationAttempt(ctx context.Context, arg CreateNotif
 	return i, err
 }
 
+const createNotificationAttemptIgnoreConflict = `-- name: CreateNotificationAttemptIgnoreConflict :execrows
+INSERT INTO notification_attempts (
+    notification_id,
+    attempt_no,
+    outcome,
+    provider_status,
+    error,
+    duration_ms,
+    started_at,
+    finished_at
+) VALUES (
+    $1,
+    $2,
+    $3,
+    $4,
+    $5,
+    $6,
+    $7,
+    $8
+) ON CONFLICT (notification_id, attempt_no) DO NOTHING
+`
+
+type CreateNotificationAttemptIgnoreConflictParams struct {
+	NotificationID pgtype.UUID        `json:"notification_id"`
+	AttemptNo      int32              `json:"attempt_no"`
+	Outcome        string             `json:"outcome"`
+	ProviderStatus pgtype.Int4        `json:"provider_status"`
+	Error          pgtype.Text        `json:"error"`
+	DurationMs     pgtype.Int4        `json:"duration_ms"`
+	StartedAt      pgtype.Timestamptz `json:"started_at"`
+	FinishedAt     pgtype.Timestamptz `json:"finished_at"`
+}
+
+func (q *Queries) CreateNotificationAttemptIgnoreConflict(ctx context.Context, arg CreateNotificationAttemptIgnoreConflictParams) (int64, error) {
+	result, err := q.db.Exec(ctx, createNotificationAttemptIgnoreConflict,
+		arg.NotificationID,
+		arg.AttemptNo,
+		arg.Outcome,
+		arg.ProviderStatus,
+		arg.Error,
+		arg.DurationMs,
+		arg.StartedAt,
+		arg.FinishedAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getNotification = `-- name: GetNotification :one
 SELECT id, channel, email, webhook_endpoint_id, template_slug, payload, status, scheduled_at, attempts, last_error, delivered_at, canceled_at, created_at, updated_at
 FROM notifications
