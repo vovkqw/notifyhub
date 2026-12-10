@@ -37,6 +37,7 @@ func setEnv(t *testing.T, overrides map[string]string) {
 		"OUTBOX_POLL_INTERVAL":        "",
 		"OUTBOX_BATCH_SIZE":           "",
 		"RETENTION_OUTBOX":            "",
+		"RETENTION_REPLAY_AUDIT":      "",
 		"IDEMPOTENCY_TTL":             "",
 		"WORKER_CONCURRENCY":          "",
 		"WORKER_PREFETCH":             "",
@@ -74,6 +75,7 @@ func TestLoadValid(t *testing.T) {
 		"OUTBOX_POLL_INTERVAL":        "250ms",
 		"OUTBOX_BATCH_SIZE":           "100",
 		"RETENTION_OUTBOX":            "72h",
+		"RETENTION_REPLAY_AUDIT":      "720h",
 		"IDEMPOTENCY_TTL":             "12h",
 		"WORKER_CONCURRENCY":          "4",
 		"WORKER_PREFETCH":             "16",
@@ -137,6 +139,9 @@ func TestLoadValid(t *testing.T) {
 	}
 	if cfg.RetentionOutbox != 72*time.Hour {
 		t.Errorf("RetentionOutbox = %v, want 72h", cfg.RetentionOutbox)
+	}
+	if cfg.RetentionReplayAudit != 720*time.Hour {
+		t.Errorf("RetentionReplayAudit = %v, want 720h", cfg.RetentionReplayAudit)
 	}
 	if cfg.IdempotencyTTL != 12*time.Hour {
 		t.Errorf("IdempotencyTTL = %v, want 12h", cfg.IdempotencyTTL)
@@ -206,6 +211,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.RetentionOutbox != 168*time.Hour {
 		t.Errorf("RetentionOutbox = %v, want 168h", cfg.RetentionOutbox)
 	}
+	if cfg.RetentionReplayAudit != 90*24*time.Hour {
+		t.Errorf("RetentionReplayAudit = %v, want 2160h", cfg.RetentionReplayAudit)
+	}
 	if cfg.IdempotencyTTL != 24*time.Hour {
 		t.Errorf("IdempotencyTTL = %v, want 24h", cfg.IdempotencyTTL)
 	}
@@ -236,6 +244,39 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.LogAddSource {
 		t.Error("LogAddSource = true, want false")
+	}
+}
+
+func TestLoadInvalidRetentionReplayAudit(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{
+			name:  "zero",
+			value: "0s",
+		},
+		{
+			name:  "negative",
+			value: "-1h",
+		},
+		{
+			name:  "malformed",
+			value: "90d",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setEnv(t, map[string]string{"RETENTION_REPLAY_AUDIT": tt.value})
+			_, err := Load()
+			if err == nil {
+				t.Fatal("Load() error = nil, want error")
+			}
+			if !strings.Contains(err.Error(), "RETENTION_REPLAY_AUDIT") {
+				t.Errorf("Load() error = %q, want it to name RETENTION_REPLAY_AUDIT", err)
+			}
+		})
 	}
 }
 

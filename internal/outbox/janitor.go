@@ -9,27 +9,31 @@ import (
 )
 
 const (
-	defaultJanitorInterval   = time.Minute
-	defaultStaleClaimAfter   = 5 * time.Minute
-	janitorIntervalMustBePos = "outbox janitor: interval must be positive"
-	janitorStaleMustBePos    = "outbox janitor: stale claim duration must be positive"
+	defaultJanitorInterval       = time.Minute
+	defaultStaleClaimAfter       = 5 * time.Minute
+	defaultRetentionReplayAudit  = 90 * 24 * time.Hour
+	janitorIntervalMustBePos     = "outbox janitor: interval must be positive"
+	janitorStaleMustBePos        = "outbox janitor: stale claim duration must be positive"
+	janitorReplayRetentionNonNeg = "outbox janitor: replay audit retention must not be negative"
 )
 
-// JanitorConfig настраивает очистку outbox и истёкших idempotency keys.
+// JanitorConfig настраивает очистку outbox, idempotency keys и replay audit.
 type JanitorConfig struct {
-	Interval        time.Duration
-	StaleClaimAfter time.Duration
-	RetentionOutbox time.Duration
-	Logger          *slog.Logger
+	Interval             time.Duration
+	StaleClaimAfter      time.Duration
+	RetentionOutbox      time.Duration
+	RetentionReplayAudit time.Duration
+	Logger               *slog.Logger
 }
 
 // Janitor освобождает зависшие claim и удаляет устаревшие записи.
 type Janitor struct {
-	repo            JanitorRepository
-	interval        time.Duration
-	staleClaimAfter time.Duration
-	retention       time.Duration
-	logger          *slog.Logger
+	repo                 JanitorRepository
+	interval             time.Duration
+	staleClaimAfter      time.Duration
+	retention            time.Duration
+	retentionReplayAudit time.Duration
+	logger               *slog.Logger
 
 	now func() time.Time
 }
@@ -60,18 +64,27 @@ func NewJanitor(repo JanitorRepository, cfg JanitorConfig) (*Janitor, error) {
 		return nil, errors.New("outbox janitor: retention must be positive")
 	}
 
+	retentionReplayAudit := cfg.RetentionReplayAudit
+	if retentionReplayAudit < 0 {
+		return nil, errors.New(janitorReplayRetentionNonNeg)
+	}
+	if retentionReplayAudit == 0 {
+		retentionReplayAudit = defaultRetentionReplayAudit
+	}
+
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	return &Janitor{
-		repo:            repo,
-		interval:        interval,
-		staleClaimAfter: staleClaimAfter,
-		retention:       cfg.RetentionOutbox,
-		logger:          logger,
-		now:             time.Now,
+		repo:                 repo,
+		interval:             interval,
+		staleClaimAfter:      staleClaimAfter,
+		retention:            cfg.RetentionOutbox,
+		retentionReplayAudit: retentionReplayAudit,
+		logger:               logger,
+		now:                  time.Now,
 	}, nil
 }
 
@@ -83,6 +96,7 @@ func (j *Janitor) RunOnce(ctx context.Context) (JanitorResult, error) {
 		ctx,
 		now.Add(-j.staleClaimAfter),
 		now.Add(-j.retention),
+		now.Add(-j.retentionReplayAudit),
 	)
 	if err != nil {
 		return JanitorResult{}, fmt.Errorf("run outbox janitor: %w", err)
@@ -99,6 +113,7 @@ func (j *Janitor) RunOnce(ctx context.Context) (JanitorResult, error) {
 		"released_claims", result.ReleasedClaims,
 		"deleted_published", result.DeletedPublished,
 		"deleted_idempotency", result.DeletedIdempotency,
+		"deleted_replay_audit", result.DeletedReplayAudit,
 	)
 
 	return result, nil

@@ -20,6 +20,7 @@ type JanitorResult struct {
 	ReleasedClaims     int64
 	DeletedPublished   int64
 	DeletedIdempotency int64
+	DeletedReplayAudit int64
 }
 
 // Repository - контракт outbox relay.
@@ -30,7 +31,7 @@ type Repository interface {
 	Stats(ctx context.Context) (Stats, error)
 }
 
-// JanitorRepository - контракт очистки outbox и идемпотентности.
+// JanitorRepository - контракт очистки outbox, идемпотентности и replay audit.
 type JanitorRepository interface {
-	RunJanitor(ctx context.Context, staleBefore, publishedBefore time.Time) (JanitorResult, error)
+	RunJanitor(ctx context.Context, staleBefore, publishedBefore, replayBefore time.Time) (JanitorResult, error)
 }

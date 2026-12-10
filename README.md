@@ -42,6 +42,22 @@ METRICS_ADDR=:9193 go run ./cmd/worker
 
 `WORKER_CONCURRENCY` задаёт число независимых потребителей на каждый канал. `RETRY_DELAYS` задаёт задержки повторов, по умолчанию `5s,30s,2m,10m`; максимум попыток - число задержек плюс одна, по умолчанию 5. Временные ошибки публикуются в TTL-очереди `notify.retry.*` и затем возвращаются в `notify.delivery.*`, постоянные ошибки и исчерпание попыток - в DLQ `notify.dlq.*`. Временная ошибка до исчерпания попыток переводит уведомление в `retrying`, постоянная - в `failed`, исчерпание попыток - в `dead`. Горячего requeue нет: `SaveResult` и статус фиксируются до публикации retry/DLQ, ack - после неё. `SIGTERM` прекращает приём новых доставок; неподтверждённые сообщения возвращаются в очередь после закрытия каналов потребителей.
 
+## Replay из DLQ
+
+Dry-run показывает план и возвращает сообщения в DLQ, не меняя БД:
+
+```sh
+make replay ARGS='--channel email --limit 10 --dry-run'
+```
+
+Фактический replay требует `--yes`; `--reason` попадает в audit:
+
+```sh
+make replay ARGS='--channel email --limit 10 --notification <id> --reason "provider recovered" --yes'
+```
+
+`--limit` задаёт максимум обработанных сообщений (по умолчанию 10, от 1 до 1000). Worker можно не останавливать.
+
 ## Требования
 
 Go 1.27, Docker Desktop с Docker Compose, GNU make.

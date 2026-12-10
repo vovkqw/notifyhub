@@ -15,20 +15,21 @@ import (
 )
 
 const (
-	defaultAppEnv          = "prod"
-	defaultHTTPAddr        = ":8080"
-	defaultGRPCAddr        = ":50051"
-	defaultMetricsAddr     = ":9091"
-	defaultRetryDelays     = "5s,30s,2m,10m"
-	defaultLogLevel        = "info"
-	defaultPollInterval    = time.Second
-	defaultOutboxBatch     = 50
-	defaultConcurrency     = 8
-	defaultPrefetch        = 8
-	defaultDeliveryTimeout = 15 * time.Second
-	defaultShutdownTimeout = 15 * time.Second
-	defaultRetention       = 168 * time.Hour
-	defaultIdempotencyTTL  = 24 * time.Hour
+	defaultAppEnv               = "prod"
+	defaultHTTPAddr             = ":8080"
+	defaultGRPCAddr             = ":50051"
+	defaultMetricsAddr          = ":9091"
+	defaultRetryDelays          = "5s,30s,2m,10m"
+	defaultLogLevel             = "info"
+	defaultPollInterval         = time.Second
+	defaultOutboxBatch          = 50
+	defaultConcurrency          = 8
+	defaultPrefetch             = 8
+	defaultDeliveryTimeout      = 15 * time.Second
+	defaultShutdownTimeout      = 15 * time.Second
+	defaultRetention            = 168 * time.Hour
+	defaultRetentionReplayAudit = 90 * 24 * time.Hour
+	defaultIdempotencyTTL       = 24 * time.Hour
 )
 
 // Config описывает проверенную конфигурацию времени выполнения.
@@ -49,6 +50,7 @@ type Config struct {
 	OutboxPollInterval   time.Duration
 	OutboxBatchSize      int
 	RetentionOutbox      time.Duration
+	RetentionReplayAudit time.Duration
 	IdempotencyTTL       time.Duration
 	WorkerConcurrency    int
 	WorkerPrefetch       int
@@ -149,6 +151,9 @@ func Load() (Config, error) {
 	add(err)
 
 	cfg.RetentionOutbox, err = positiveDuration("RETENTION_OUTBOX", defaultRetention)
+	add(err)
+
+	cfg.RetentionReplayAudit, err = positiveDuration("RETENTION_REPLAY_AUDIT", defaultRetentionReplayAudit)
 	add(err)
 
 	cfg.IdempotencyTTL, err = positiveDuration("IDEMPOTENCY_TTL", defaultIdempotencyTTL)

@@ -130,7 +130,10 @@ func (r *OutboxRepository) Stats(ctx context.Context) (outbox.Stats, error) {
 
 // RunJanitor освобождает зависшие захваты и удаляет устаревшие записи под
 // advisory-блокировкой PostgreSQL.
-func (r *OutboxRepository) RunJanitor(ctx context.Context, staleBefore, publishedBefore time.Time) (outbox.JanitorResult, error) {
+func (r *OutboxRepository) RunJanitor(
+	ctx context.Context,
+	staleBefore, publishedBefore, replayBefore time.Time,
+) (outbox.JanitorResult, error) {
 	var result outbox.JanitorResult
 
 	err := r.store.WithTx(ctx, func(q *store.Queries) error {
@@ -154,6 +157,11 @@ func (r *OutboxRepository) RunJanitor(ctx context.Context, staleBefore, publishe
 		}
 
 		result.DeletedIdempotency, err = q.DeleteExpiredIdempotencyKeys(ctx)
+		if err != nil {
+			return mapError(err)
+		}
+
+		result.DeletedReplayAudit, err = q.DeleteReplayAuditBefore(ctx, toPgTimestamptz(replayBefore))
 		if err != nil {
 			return mapError(err)
 		}

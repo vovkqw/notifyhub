@@ -62,6 +62,16 @@ type Outbox struct {
 	ClaimedBy     pgtype.Text        `json:"claimed_by"`
 }
 
+type ReplayAudit struct {
+	ID                int64              `json:"id"`
+	NotificationID    pgtype.UUID        `json:"notification_id"`
+	OriginalMessageID pgtype.UUID        `json:"original_message_id"`
+	NewMessageID      pgtype.UUID        `json:"new_message_id"`
+	Actor             string             `json:"actor"`
+	Reason            string             `json:"reason"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+}
+
 type Template struct {
 	Slug      string             `json:"slug"`
 	Channel   string             `json:"channel"`

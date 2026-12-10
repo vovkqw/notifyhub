@@ -92,8 +92,9 @@ func run() error {
 	}
 
 	janitor, err := outbox.NewJanitor(repository, outbox.JanitorConfig{
-		RetentionOutbox: cfg.RetentionOutbox,
-		Logger:          logger,
+		RetentionOutbox:      cfg.RetentionOutbox,
+		RetentionReplayAudit: cfg.RetentionReplayAudit,
+		Logger:               logger,
 	})
 	if err != nil {
 		return fmt.Errorf("create outbox janitor: %w", err)

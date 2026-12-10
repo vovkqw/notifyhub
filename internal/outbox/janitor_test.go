@@ -16,24 +16,29 @@ type fakeJanitorRepository struct {
 	calls           int
 	staleBefore     time.Time
 	publishedBefore time.Time
+	replayBefore    time.Time
 }
 
-func (r *fakeJanitorRepository) RunJanitor(_ context.Context, staleBefore, publishedBefore time.Time) (JanitorResult, error) {
+func (r *fakeJanitorRepository) RunJanitor(
+	_ context.Context,
+	staleBefore, publishedBefore, replayBefore time.Time,
+) (JanitorResult, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	r.calls++
 	r.staleBefore = staleBefore
 	r.publishedBefore = publishedBefore
+	r.replayBefore = replayBefore
 
 	return r.result, r.err
 }
 
-func (r *fakeJanitorRepository) snapshot() (calls int, staleBefore, publishedBefore time.Time) {
+func (r *fakeJanitorRepository) snapshot() (calls int, staleBefore, publishedBefore, replayBefore time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	return r.calls, r.staleBefore, r.publishedBefore
+	return r.calls, r.staleBefore, r.publishedBefore, r.replayBefore
 }
 
 func TestNewJanitorValidation(t *testing.T) {
@@ -68,6 +73,11 @@ func TestNewJanitorValidation(t *testing.T) {
 			repo: repo,
 			cfg:  JanitorConfig{StaleClaimAfter: -time.Minute, RetentionOutbox: time.Hour},
 		},
+		{
+			name: "negative replay audit retention",
+			repo: repo,
+			cfg:  JanitorConfig{RetentionOutbox: time.Hour, RetentionReplayAudit: -time.Hour},
+		},
 	}
 
 	for _, test := range tests {
@@ -94,6 +104,9 @@ func TestNewJanitorDefaults(t *testing.T) {
 	if janitor.retention != 24*time.Hour {
 		t.Errorf("retention = %s, want 24h", janitor.retention)
 	}
+	if janitor.retentionReplayAudit != defaultRetentionReplayAudit {
+		t.Errorf("retentionReplayAudit = %s, want %s", janitor.retentionReplayAudit, defaultRetentionReplayAudit)
+	}
 	if janitor.logger == nil {
 		t.Error("logger = nil, want default logger")
 	}
@@ -105,10 +118,11 @@ func TestNewJanitorDefaults(t *testing.T) {
 func TestNewJanitorKeepsCustomValues(t *testing.T) {
 	logger := discardLogger()
 	janitor, err := NewJanitor(&fakeJanitorRepository{}, JanitorConfig{
-		Interval:        30 * time.Second,
-		StaleClaimAfter: 2 * time.Minute,
-		RetentionOutbox: 48 * time.Hour,
-		Logger:          logger,
+		Interval:             30 * time.Second,
+		StaleClaimAfter:      2 * time.Minute,
+		RetentionOutbox:      48 * time.Hour,
+		RetentionReplayAudit: 30 * 24 * time.Hour,
+		Logger:               logger,
 	})
 	if err != nil {
 		t.Fatalf("NewJanitor() error = %v", err)
@@ -119,6 +133,9 @@ func TestNewJanitorKeepsCustomValues(t *testing.T) {
 	}
 	if janitor.retention != 48*time.Hour {
 		t.Errorf("retention = %s, want 48h", janitor.retention)
+	}
+	if janitor.retentionReplayAudit != 30*24*time.Hour {
+		t.Errorf("retentionReplayAudit = %s, want 720h", janitor.retentionReplayAudit)
 	}
 	if janitor.logger != logger {
 		t.Error("custom logger not preserved")
@@ -132,6 +149,7 @@ func TestJanitorRunOnceLocked(t *testing.T) {
 			ReleasedClaims:     2,
 			DeletedPublished:   3,
 			DeletedIdempotency: 4,
+			DeletedReplayAudit: 5,
 		},
 	}
 	janitor, err := NewJanitor(repo, JanitorConfig{
@@ -153,7 +171,7 @@ func TestJanitorRunOnceLocked(t *testing.T) {
 		t.Errorf("RunOnce() result = %+v, want %+v", result, repo.result)
 	}
 
-	calls, staleBefore, publishedBefore := repo.snapshot()
+	calls, staleBefore, publishedBefore, replayBefore := repo.snapshot()
 	if calls != 1 {
 		t.Errorf("RunJanitor() calls = %d, want 1", calls)
 	}
@@ -163,13 +181,17 @@ func TestJanitorRunOnceLocked(t *testing.T) {
 	if want := now.Add(-24 * time.Hour); !publishedBefore.Equal(want) {
 		t.Errorf("publishedBefore = %s, want %s", publishedBefore, want)
 	}
+	if want := now.Add(-defaultRetentionReplayAudit); !replayBefore.Equal(want) {
+		t.Errorf("replayBefore = %s, want %s", replayBefore, want)
+	}
 }
 
 func TestJanitorRunOnceNoLock(t *testing.T) {
 	repo := &fakeJanitorRepository{result: JanitorResult{Locked: false}}
 	janitor, err := NewJanitor(repo, JanitorConfig{
-		RetentionOutbox: 48 * time.Hour,
-		Logger:          discardLogger(),
+		RetentionOutbox:      48 * time.Hour,
+		RetentionReplayAudit: 60 * 24 * time.Hour,
+		Logger:               discardLogger(),
 	})
 	if err != nil {
 		t.Fatalf("NewJanitor() error = %v", err)
@@ -186,7 +208,7 @@ func TestJanitorRunOnceNoLock(t *testing.T) {
 		t.Errorf("RunOnce() result = %+v, want Locked=false", result)
 	}
 
-	calls, staleBefore, publishedBefore := repo.snapshot()
+	calls, staleBefore, publishedBefore, replayBefore := repo.snapshot()
 	if calls != 1 {
 		t.Errorf("RunJanitor() calls = %d, want 1", calls)
 	}
@@ -195,6 +217,9 @@ func TestJanitorRunOnceNoLock(t *testing.T) {
 	}
 	if want := now.Add(-48 * time.Hour); !publishedBefore.Equal(want) {
 		t.Errorf("publishedBefore = %s, want %s", publishedBefore, want)
+	}
+	if want := now.Add(-60 * 24 * time.Hour); !replayBefore.Equal(want) {
+		t.Errorf("replayBefore = %s, want %s", replayBefore, want)
 	}
 }
 
@@ -232,7 +257,7 @@ func TestJanitorRunCallsImmediatelyAndStops(t *testing.T) {
 
 	deadline := time.Now().Add(time.Second)
 	for {
-		calls, _, _ := repo.snapshot()
+		calls, _, _, _ := repo.snapshot()
 		if calls > 0 {
 			break
 		}
@@ -254,7 +279,7 @@ func TestJanitorRunCallsImmediatelyAndStops(t *testing.T) {
 		t.Fatal("Run() did not stop after context cancellation")
 	}
 
-	if calls, _, _ := repo.snapshot(); calls != 1 {
+	if calls, _, _, _ := repo.snapshot(); calls != 1 {
 		t.Errorf("RunJanitor() calls = %d, want 1", calls)
 	}
 }

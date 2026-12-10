@@ -142,8 +142,8 @@ Worker классифицирует ошибку доставки как `transi
    - `transient_error` после исчерпания попыток: статус `dead`, затем публикация в `notify.dlx`.
 2. Исходное сообщение подтверждается только после успешной публикации в DLQ.
 3. Оператор смотрит очередь `notify.dlq.<channel>` в Management UI, Management API или через `rabbitmqctl`.
-4. Replay запланирован на Stage 19 и сейчас не реализован. По плану `cmd/replay` создаст новую доставку: новый delivery ID, статус `pending` и событие `outbox(delivery)`; исходное DLQ-сообщение будет подтверждено только после commit.
-5. По плану старое сообщение не будет публиковаться повторно в `notify.delivery`.
+4. `cmd/replay` (`make replay`) читает DLQ с manual ack. Dry-run печатает план и возвращает сообщения через `Nack(requeue=true)`, не меняя БД. Фактический replay требует `--yes` и сбрасывает `failed`/`dead` в `pending`, `attempts=0`, `last_error=NULL`; в одной транзакции создаются новое событие `outbox(delivery)` с новым delivery ID и строка `replay_audit`. Исходное DLQ-сообщение подтверждается только после commit.
+5. Старое сообщение повторно в `notify.delivery` не публикуется. Повторный replay уведомления в `pending` или `delivered` пропускается и подтверждается без новой доставки. Audit хранится 90 дней (`RETENTION_REPLAY_AUDIT`), очистка выполняется janitor.
 
 ## Publisher и Consumer
 

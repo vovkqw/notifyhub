@@ -10,17 +10,18 @@ LDFLAGS := -X github.com/vovkqw/notifyhub/internal/version.Version=$(VERSION)
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build test test-race lint fmt proto sqlc migrate-up migrate-down migrate-status migrate-version up down down-v ps e2e bench
+.PHONY: help build test test-race lint fmt proto sqlc migrate-up migrate-down migrate-status migrate-version replay up down down-v ps e2e bench
 
 help: ## Показать цели
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
 
-build: ## Собрать api, outbox, worker и migrate
+build: ## Собрать api, outbox, worker, migrate и replay
 	mkdir -p bin
 	$(GO) build -ldflags "$(LDFLAGS)" -o bin/api ./cmd/api
 	$(GO) build -ldflags "$(LDFLAGS)" -o bin/outbox ./cmd/outbox
 	$(GO) build -ldflags "$(LDFLAGS)" -o bin/worker ./cmd/worker
 	$(GO) build -ldflags "$(LDFLAGS)" -o bin/migrate ./cmd/migrate
+	$(GO) build -ldflags "$(LDFLAGS)" -o bin/replay ./cmd/replay
 
 test: ## Запустить unit-тесты
 	$(GO) test ./...
@@ -56,6 +57,10 @@ migrate-status: ## Показать применённые миграции
 migrate-version: ## Показать версию миграций
 	@test -f .env || { echo "error: .env not found; copy .env.example to .env" >&2; exit 1; }
 	@set -a; . ./.env; set +a; $(GO) run ./cmd/migrate version
+
+replay: ## Запустить replay сообщений из DLQ
+	@test -f .env || { echo "error: .env not found; copy .env.example to .env" >&2; exit 1; }
+	@set -a; . ./.env; set +a; $(GO) run ./cmd/replay $(ARGS)
 
 up: ## Поднять локальный стек
 	$(COMPOSE) up -d --wait
