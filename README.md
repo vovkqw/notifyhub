@@ -42,7 +42,9 @@ make replay ARGS='--channel email --limit 10 --notification <id> --reason "provi
 
 ## Тесты и coverage
 
-Unit-тесты не требуют Docker: `make test` запускает `go test ./...`, `make test-race` - `go test -race -count=1 ./...`. Интеграционные тесты помечены build-тегом `integration` и запускаются отдельно.
+Unit-тесты не требуют Docker: `make test` запускает `go test ./...`, `make test-race` - `go test -race -count=1 ./...`.
+
+Интеграционные тесты помечены build-тегом `integration` и запускаются через `make test-integration`. Они сами поднимают PostgreSQL, RabbitMQ и MailHog в testcontainers, применяют миграции к чистой базе и не используют локальный compose. Контейнеры изолированы по пакетам, queue/notification имена уникальны внутри теста. Если в CI недоступен Ryuk, запускайте `TESTCONTAINERS_RYUK_DISABLED=true make test-integration`.
 
 `make coverage` запускает unit-тесты с race detector, пишет `coverage.out` и проверяет пороги:
 

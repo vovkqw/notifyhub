@@ -18,6 +18,7 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/rabbitmq"
+	"github.com/testcontainers/testcontainers-go/wait"
 
 	"github.com/vovkqw/notifyhub/internal/broker"
 	"github.com/vovkqw/notifyhub/internal/notification"
@@ -403,7 +404,12 @@ func TestTopologyIntegration(t *testing.T) {
 func startRabbitMQ(ctx context.Context, t *testing.T) *rabbitmq.RabbitMQContainer {
 	t.Helper()
 
-	container, err := rabbitmq.Run(ctx, testRabbitMQImage)
+	container, err := rabbitmq.Run(
+		ctx,
+		testRabbitMQImage,
+		testcontainers.WithAdditionalWaitStrategy(wait.ForListeningPort("5672/tcp").
+			WithStartupTimeout(60*time.Second)),
+	)
 	if err != nil {
 		t.Fatalf("run rabbitmq container: %v", err)
 	}

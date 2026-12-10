@@ -10,7 +10,7 @@ LDFLAGS := -X github.com/vovkqw/notifyhub/internal/version.Version=$(VERSION)
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build test test-race coverage lint fmt proto sqlc migrate-up migrate-down migrate-status migrate-version replay up down down-v ps e2e bench
+.PHONY: help build test test-race test-integration coverage lint fmt proto sqlc migrate-up migrate-down migrate-status migrate-version replay up down down-v ps e2e bench
 
 help: ## Показать цели
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
@@ -28,6 +28,9 @@ test: ## Запустить unit-тесты
 
 test-race: ## Запустить тесты с race detector
 	$(GO) test -race -count=1 ./...
+
+test-integration: ## Запустить integration-тесты в testcontainers
+	$(GO) test -tags=integration -race -count=1 -timeout 10m ./...
 
 coverage: ## Проверить coverage domain и overall
 	bash scripts/coverage.sh
