@@ -27,6 +27,8 @@ const (
 	defaultPrefetch        = 8
 	defaultDeliveryTimeout = 15 * time.Second
 	defaultShutdownTimeout = 15 * time.Second
+	defaultRetention       = 168 * time.Hour
+	defaultIdempotencyTTL  = 24 * time.Hour
 )
 
 // Config описывает проверенную конфигурацию времени выполнения.
@@ -45,6 +47,8 @@ type Config struct {
 	WebhookAllowPrivate  bool
 	OutboxPollInterval   time.Duration
 	OutboxBatchSize      int
+	RetentionOutbox      time.Duration
+	IdempotencyTTL       time.Duration
 	WorkerConcurrency    int
 	WorkerPrefetch       int
 	RetryDelays          []time.Duration
@@ -130,6 +134,12 @@ func Load() (Config, error) {
 	add(err)
 
 	cfg.OutboxBatchSize, err = positiveInt("OUTBOX_BATCH_SIZE", defaultOutboxBatch)
+	add(err)
+
+	cfg.RetentionOutbox, err = positiveDuration("RETENTION_OUTBOX", defaultRetention)
+	add(err)
+
+	cfg.IdempotencyTTL, err = positiveDuration("IDEMPOTENCY_TTL", defaultIdempotencyTTL)
 	add(err)
 
 	cfg.WorkerConcurrency, err = positiveInt("WORKER_CONCURRENCY", defaultConcurrency)

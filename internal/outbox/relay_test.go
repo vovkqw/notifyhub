@@ -1,0 +1,748 @@
+package outbox
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+	"github.com/rabbitmq/amqp091-go"
+
+	"github.com/vovkqw/notifyhub/internal/broker"
+	"github.com/vovkqw/notifyhub/internal/notification"
+)
+
+type fakeRelayRepository struct {
+	mu sync.Mutex
+
+	events   []notification.OutboxEvent
+	stats    Stats
+	claimErr error
+	statsErr error
+
+	markPublishedErr error
+	markFailedErr    error
+
+	claimed            []notification.OutboxEvent
+	claimRelayID       string
+	claimLimit         int
+	published          []notification.OutboxEvent
+	failed             []fakeMarkFailedCall
+	statsCalls         int
+	markPublishedCalls int
+}
+
+type fakeMarkFailedCall struct {
+	id          int64
+	lastError   string
+	availableAt time.Time
+}
+
+func (r *fakeRelayRepository) Claim(_ context.Context, relayID string, limit int) ([]notification.OutboxEvent, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.claimRelayID = relayID
+	r.claimLimit = limit
+	if r.claimErr != nil {
+		return nil, r.claimErr
+	}
+
+	events := make([]notification.OutboxEvent, len(r.events))
+	copy(events, r.events)
+	r.claimed = append(r.claimed, events...)
+	r.events = nil
+
+	return events, nil
+}
+
+func (r *fakeRelayRepository) MarkPublished(_ context.Context, event notification.OutboxEvent) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.markPublishedCalls++
+	r.published = append(r.published, event)
+
+	return r.markPublishedErr
+}
+
+func (r *fakeRelayRepository) MarkFailed(_ context.Context, id int64, lastError string, availableAt time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.failed = append(r.failed, fakeMarkFailedCall{
+		id:          id,
+		lastError:   lastError,
+		availableAt: availableAt,
+	})
+
+	return r.markFailedErr
+}
+
+func (r *fakeRelayRepository) Stats(_ context.Context) (Stats, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.statsCalls++
+
+	return r.stats, r.statsErr
+}
+
+type fakePublisher struct {
+	mu sync.Mutex
+
+	err   error
+	calls []fakePublishCall
+}
+
+type fakePublishCall struct {
+	exchange   string
+	routingKey string
+	publishing amqp091.Publishing
+}
+
+func (p *fakePublisher) Publish(_ context.Context, exchange, routingKey string, publishing amqp091.Publishing) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.calls = append(p.calls, fakePublishCall{
+		exchange:   exchange,
+		routingKey: routingKey,
+		publishing: publishing,
+	})
+
+	return p.err
+}
+
+type testEnvelope struct {
+	broker.Message
+	Delay     string `json:"delay,omitempty"`
+	LastError string `json:"last_error,omitempty"`
+}
+
+func TestNewRelayValidation(t *testing.T) {
+	repo := &fakeRelayRepository{}
+	publisher := &fakePublisher{}
+
+	tests := []struct {
+		name      string
+		repo      Repository
+		publisher Publisher
+		cfg       RelayConfig
+	}{
+		{
+			name:      "nil repository",
+			publisher: publisher,
+			cfg:       RelayConfig{RelayID: "relay"},
+		},
+		{
+			name: "nil publisher",
+			repo: repo,
+			cfg:  RelayConfig{RelayID: "relay"},
+		},
+		{
+			name:      "empty relay ID",
+			repo:      repo,
+			publisher: publisher,
+			cfg:       RelayConfig{RelayID: " "},
+		},
+		{
+			name:      "negative batch size",
+			repo:      repo,
+			publisher: publisher,
+			cfg:       RelayConfig{RelayID: "relay", BatchSize: -1},
+		},
+		{
+			name:      "negative poll interval",
+			repo:      repo,
+			publisher: publisher,
+			cfg:       RelayConfig{RelayID: "relay", PollInterval: -time.Second},
+		},
+		{
+			name:      "negative publish timeout",
+			repo:      repo,
+			publisher: publisher,
+			cfg:       RelayConfig{RelayID: "relay", PublishTimeout: -time.Second},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := NewRelay(test.repo, test.publisher, test.cfg); err == nil {
+				t.Fatal("NewRelay() error = nil, want validation error")
+			}
+		})
+	}
+}
+
+func TestNewRelayDefaults(t *testing.T) {
+	relay, err := NewRelay(&fakeRelayRepository{}, &fakePublisher{}, RelayConfig{RelayID: "relay"})
+	if err != nil {
+		t.Fatalf("NewRelay() error = %v", err)
+	}
+
+	if relay.batchSize != defaultRelayBatchSize {
+		t.Errorf("batchSize = %d, want %d", relay.batchSize, defaultRelayBatchSize)
+	}
+	if relay.pollInterval != defaultRelayPollInterval {
+		t.Errorf("pollInterval = %s, want %s", relay.pollInterval, defaultRelayPollInterval)
+	}
+	if relay.publishTimeout != defaultPublishTimeout {
+		t.Errorf("publishTimeout = %s, want %s", relay.publishTimeout, defaultPublishTimeout)
+	}
+	if relay.markTimeout != defaultMarkTimeout {
+		t.Errorf("markTimeout = %s, want %s", relay.markTimeout, defaultMarkTimeout)
+	}
+	if relay.backoffBase != defaultBackoffBase {
+		t.Errorf("backoffBase = %s, want %s", relay.backoffBase, defaultBackoffBase)
+	}
+	if relay.backoffMax != defaultBackoffMax {
+		t.Errorf("backoffMax = %s, want %s", relay.backoffMax, defaultBackoffMax)
+	}
+	if relay.jitter == nil {
+		t.Error("jitter = nil, want default jitter")
+	}
+	if relay.now == nil {
+		t.Error("now = nil, want clock")
+	}
+	if relay.logger == nil {
+		t.Error("logger = nil, want default logger")
+	}
+}
+
+func TestNewRelayKeepsCustomValues(t *testing.T) {
+	logger := discardLogger()
+	relay, err := NewRelay(&fakeRelayRepository{}, &fakePublisher{}, RelayConfig{
+		RelayID:        "relay",
+		BatchSize:      7,
+		PollInterval:   2 * time.Second,
+		PublishTimeout: 3 * time.Second,
+		Logger:         logger,
+	})
+	if err != nil {
+		t.Fatalf("NewRelay() error = %v", err)
+	}
+
+	if relay.batchSize != 7 || relay.pollInterval != 2*time.Second || relay.publishTimeout != 3*time.Second {
+		t.Errorf("custom config not preserved: %+v", relay)
+	}
+	if relay.logger != logger {
+		t.Error("custom logger not preserved")
+	}
+}
+
+func TestRelayRetryDelay(t *testing.T) {
+	relay := &Relay{
+		backoffBase: time.Second,
+		backoffMax:  time.Minute,
+		jitter:      func() time.Duration { return 0 },
+	}
+
+	tests := []struct {
+		attempts int
+		want     time.Duration
+	}{
+		{attempts: 1, want: 2 * time.Second},
+		{attempts: 2, want: 4 * time.Second},
+		{attempts: 4, want: 16 * time.Second},
+		{attempts: 6, want: time.Minute},
+		{attempts: 20, want: time.Minute},
+	}
+
+	for _, test := range tests {
+		if got := relay.retryDelay(test.attempts); got != test.want {
+			t.Errorf("retryDelay(%d) = %s, want %s", test.attempts, got, test.want)
+		}
+	}
+
+	relay.jitter = func() time.Duration { return 250 * time.Millisecond }
+	if got, want := relay.retryDelay(1), 2250*time.Millisecond; got != want {
+		t.Errorf("retryDelay(1) with jitter = %s, want %s", got, want)
+	}
+
+	relay.jitter = defaultJitter
+	for i := 0; i < 1000; i++ {
+		jitter := relay.jitter()
+		if jitter < 0 || jitter > defaultJitterMax {
+			t.Fatalf("default jitter = %s, want range [0, %s]", jitter, defaultJitterMax)
+		}
+	}
+}
+
+func TestNewRelayID(t *testing.T) {
+	hostname, err := os.Hostname()
+	if err != nil {
+		t.Fatalf("os.Hostname() error = %v", err)
+	}
+
+	first, err := NewRelayID()
+	if err != nil {
+		t.Fatalf("NewRelayID() error = %v", err)
+	}
+	second, err := NewRelayID()
+	if err != nil {
+		t.Fatalf("NewRelayID() error = %v", err)
+	}
+
+	if !strings.Contains(first, hostname) {
+		t.Errorf("NewRelayID() = %q, want hostname %q", first, hostname)
+	}
+	if !strings.Contains(first, strconv.Itoa(os.Getpid())) {
+		t.Errorf("NewRelayID() = %q, want pid %d", first, os.Getpid())
+	}
+	if len(first) < 36 {
+		t.Fatalf("NewRelayID() = %q, want uuid suffix", first)
+	}
+	if _, err := uuid.Parse(first[len(first)-36:]); err != nil {
+		t.Errorf("NewRelayID() uuid suffix = %q, parse error = %v", first[len(first)-36:], err)
+	}
+	if first == second {
+		t.Errorf("NewRelayID() returned duplicate IDs %q", first)
+	}
+}
+
+func TestRouteEvent(t *testing.T) {
+	message := broker.Message{
+		Version:        broker.MessageVersion,
+		MessageID:      uuid.New(),
+		NotificationID: uuid.New(),
+		Channel:        notification.ChannelEmail,
+		Attempt:        2,
+	}
+
+	tests := []struct {
+		name         string
+		eventType    string
+		envelope     testEnvelope
+		wantExchange string
+		wantKey      string
+		wantErr      bool
+	}{
+		{
+			name:         "delivery",
+			eventType:    eventTypeDelivery,
+			envelope:     testEnvelope{Message: message},
+			wantExchange: broker.ExchangeDelivery,
+			wantKey:      "email",
+		},
+		{
+			name:         "retry",
+			eventType:    eventTypeRetry,
+			envelope:     testEnvelope{Message: message, Delay: "5s"},
+			wantExchange: broker.ExchangeRetry,
+			wantKey:      "retry.email.5s",
+		},
+		{
+			name:         "dlq",
+			eventType:    eventTypeDLQ,
+			envelope:     testEnvelope{Message: message, LastError: "boom"},
+			wantExchange: broker.ExchangeDLX,
+			wantKey:      "email",
+		},
+
+		{
+			name:      "retry without delay",
+			eventType: eventTypeRetry,
+			envelope:  testEnvelope{Message: message},
+			wantErr:   true,
+		},
+		{
+			name:      "unsupported event type",
+			eventType: "unknown",
+			envelope:  testEnvelope{Message: message},
+			wantErr:   true,
+		},
+		{
+			name:      "invalid channel",
+			eventType: eventTypeDelivery,
+			envelope: testEnvelope{Message: broker.Message{
+				Channel: notification.Channel("sms"),
+			}},
+			wantErr: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			payload, err := json.Marshal(test.envelope)
+			if err != nil {
+				t.Fatalf("json.Marshal() error = %v", err)
+			}
+			event := notification.OutboxEvent{EventType: test.eventType, Payload: payload}
+
+			route, err := routeEvent(event)
+			if test.wantErr {
+				if err == nil {
+					t.Fatal("routeEvent() error = nil, want error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("routeEvent() error = %v", err)
+			}
+			if route.exchange != test.wantExchange {
+				t.Errorf("exchange = %q, want %q", route.exchange, test.wantExchange)
+			}
+			if route.routingKey != test.wantKey {
+				t.Errorf("routing key = %q, want %q", route.routingKey, test.wantKey)
+			}
+			if route.lastError != test.envelope.LastError {
+				t.Errorf("last error = %q, want %q", route.lastError, test.envelope.LastError)
+			}
+		})
+	}
+}
+
+func TestRouteEventInvalidPayload(t *testing.T) {
+	event := notification.OutboxEvent{
+		EventType: eventTypeDelivery,
+		Payload:   json.RawMessage(`{"v":`),
+	}
+
+	if _, err := routeEvent(event); err == nil {
+		t.Fatal("routeEvent() error = nil, want payload decode error")
+	}
+}
+
+func TestRouteEventNumericDelay(t *testing.T) {
+	message := broker.Message{
+		Version:        broker.MessageVersion,
+		MessageID:      uuid.New(),
+		NotificationID: uuid.New(),
+		Channel:        notification.ChannelWebhook,
+		Attempt:        2,
+	}
+	payload, err := json.Marshal(struct {
+		broker.Message
+		Delay int64 `json:"delay"`
+	}{
+		Message: message,
+		Delay:   int64(5 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+
+	route, err := routeEvent(notification.OutboxEvent{
+		EventType: eventTypeRetry,
+		Payload:   payload,
+	})
+	if err != nil {
+		t.Fatalf("routeEvent() error = %v", err)
+	}
+	if want := "retry.webhook.5s"; route.routingKey != want {
+		t.Errorf("routing key = %q, want %q", route.routingKey, want)
+	}
+}
+
+func TestRelayRunOncePublishesEvent(t *testing.T) {
+	repo := &fakeRelayRepository{
+		stats: Stats{Pending: 3, OldestAge: 1500 * time.Millisecond},
+	}
+	publisher := &fakePublisher{}
+	relay := newTestRelay(t, repo, publisher)
+	relay.now = func() time.Time { return time.Unix(1000, 0).UTC() }
+	relay.jitter = func() time.Duration { return 0 }
+
+	messageID := uuid.New()
+	notificationID := uuid.New()
+	message := broker.Message{
+		Version:        broker.MessageVersion,
+		MessageID:      messageID,
+		NotificationID: notificationID,
+		Channel:        notification.ChannelEmail,
+		Attempt:        1,
+	}
+	payload, err := json.Marshal(testEnvelope{Message: message, LastError: "previous"})
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	event := notification.OutboxEvent{
+		ID:            42,
+		MessageID:     messageID,
+		AggregateType: "notification",
+		AggregateID:   notificationID,
+		EventType:     eventTypeDelivery,
+		Payload:       payload,
+		TraceParent:   pointer("00-trace-parent"),
+	}
+	repo.events = []notification.OutboxEvent{event}
+
+	result, err := relay.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+	if result != (BatchResult{Claimed: 1, Published: 1, Failed: 0}) {
+		t.Errorf("RunOnce() result = %+v, want claimed/published 1", result)
+	}
+	if repo.claimRelayID != "relay-test" {
+		t.Errorf("Claim() relay ID = %q, want %q", repo.claimRelayID, "relay-test")
+	}
+	if repo.claimLimit != defaultRelayBatchSize {
+		t.Errorf("Claim() limit = %d, want %d", repo.claimLimit, defaultRelayBatchSize)
+	}
+	if len(publisher.calls) != 1 {
+		t.Fatalf("Publish() calls = %d, want 1", len(publisher.calls))
+	}
+
+	call := publisher.calls[0]
+	if call.exchange != broker.ExchangeDelivery || call.routingKey != "email" {
+		t.Errorf("published to %q/%q, want %q/email", call.exchange, call.routingKey, broker.ExchangeDelivery)
+	}
+	if !bytes.Equal(call.publishing.Body, payload) {
+		t.Error("Publish() body differs from event payload")
+	}
+	if call.publishing.ContentType != "application/json" {
+		t.Errorf("ContentType = %q, want application/json", call.publishing.ContentType)
+	}
+	if call.publishing.MessageId != messageID.String() {
+		t.Errorf("MessageId = %q, want %q", call.publishing.MessageId, messageID)
+	}
+	if got := call.publishing.Headers[broker.HeaderMessageID]; got != messageID.String() {
+		t.Errorf("header %s = %v, want %s", broker.HeaderMessageID, got, messageID)
+	}
+	if got := call.publishing.Headers[broker.HeaderTraceparent]; got != "00-trace-parent" {
+		t.Errorf("header %s = %v, want trace parent", broker.HeaderTraceparent, got)
+	}
+	if got := call.publishing.Headers[broker.HeaderLastError]; got != "previous" {
+		t.Errorf("header %s = %v, want previous", broker.HeaderLastError, got)
+	}
+	if len(repo.published) != 1 || repo.published[0].ID != event.ID {
+		t.Errorf("MarkPublished() calls = %+v, want event %d", repo.published, event.ID)
+	}
+	if len(repo.failed) != 0 {
+		t.Errorf("MarkFailed() calls = %+v, want none", repo.failed)
+	}
+	if repo.statsCalls != 1 {
+		t.Errorf("Stats() calls = %d, want 1", repo.statsCalls)
+	}
+}
+
+func TestRelayRunOnceMarksFailedWithBackoff(t *testing.T) {
+	repo := &fakeRelayRepository{}
+	publisher := &fakePublisher{err: errors.New(strings.Repeat("x", 600))}
+	relay := newTestRelay(t, repo, publisher)
+
+	fixedNow := time.Unix(1_700_000_000, 0).UTC()
+	relay.now = func() time.Time { return fixedNow }
+	relay.jitter = func() time.Duration { return 250 * time.Millisecond }
+
+	event := newDeliveryEvent(t, "email")
+	event.Attempts = 1 // post-failure count = 2 -> 4s backoff
+	repo.events = []notification.OutboxEvent{event}
+
+	result, err := relay.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+	if result != (BatchResult{Claimed: 1, Published: 0, Failed: 1}) {
+		t.Errorf("RunOnce() result = %+v, want claimed/failed 1", result)
+	}
+	if len(repo.published) != 0 {
+		t.Errorf("MarkPublished() calls = %+v, want none", repo.published)
+	}
+	if len(repo.failed) != 1 {
+		t.Fatalf("MarkFailed() calls = %d, want 1", len(repo.failed))
+	}
+
+	failed := repo.failed[0]
+	if failed.id != event.ID {
+		t.Errorf("MarkFailed() id = %d, want %d", failed.id, event.ID)
+	}
+	if len(failed.lastError) != maxLastErrorLength {
+		t.Errorf("last error length = %d, want %d", len(failed.lastError), maxLastErrorLength)
+	}
+	if want := fixedNow.Add(4250 * time.Millisecond); !failed.availableAt.Equal(want) {
+		t.Errorf("availableAt = %s, want %s", failed.availableAt, want)
+	}
+}
+
+func TestRelayRunOnceContinuesAfterMarkPublishedError(t *testing.T) {
+	repo := &fakeRelayRepository{markPublishedErr: errors.New("database is down")}
+	publisher := &fakePublisher{}
+	relay := newTestRelay(t, repo, publisher)
+
+	repo.events = []notification.OutboxEvent{
+		newDeliveryEvent(t, "email"),
+		newDeliveryEvent(t, "webhook"),
+	}
+
+	result, err := relay.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce() error = %v, want nil per-event error", err)
+	}
+	if result.Published != 2 || result.Failed != 0 {
+		t.Errorf("RunOnce() result = %+v, want 2 published", result)
+	}
+	if len(publisher.calls) != 2 {
+		t.Errorf("Publish() calls = %d, want 2", len(publisher.calls))
+	}
+	if repo.markPublishedCalls != 2 {
+		t.Errorf("MarkPublished() calls = %d, want 2", repo.markPublishedCalls)
+	}
+}
+
+func TestRelayRunOnceReturnsStatsError(t *testing.T) {
+	repo := &fakeRelayRepository{statsErr: errors.New("stats failed")}
+	relay := newTestRelay(t, repo, &fakePublisher{})
+
+	result, err := relay.RunOnce(context.Background())
+	if err == nil {
+		t.Fatal("RunOnce() error = nil, want stats error")
+	}
+	if result.Claimed != 0 {
+		t.Errorf("RunOnce() result = %+v, want empty batch", result)
+	}
+}
+
+func TestRelayRunStopsOnCancel(t *testing.T) {
+	repo := &fakeRelayRepository{}
+	relay := newTestRelay(t, repo, &fakePublisher{})
+	relay.pollInterval = time.Hour
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- relay.Run(ctx)
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		repo.mu.Lock()
+		calls := repo.statsCalls
+		repo.mu.Unlock()
+		if calls > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("Run() did not poll the repository")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Run() error = %v, want nil", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run() did not stop after context cancellation")
+	}
+}
+
+func TestMetricsHelpers(t *testing.T) {
+	pendingBefore := gaugeValue(t, outboxPending)
+	oldestBefore := gaugeValue(t, outboxOldestAge)
+	defer func() {
+		outboxPending.Set(pendingBefore)
+		outboxOldestAge.Set(oldestBefore)
+	}()
+
+	setOutboxStats(Stats{Pending: 7, OldestAge: 1500 * time.Millisecond})
+
+	if got := gaugeValue(t, outboxPending); got != 7 {
+		t.Errorf("outbox_pending = %v, want 7", got)
+	}
+	if got := gaugeValue(t, outboxOldestAge); got != 1.5 {
+		t.Errorf("outbox_oldest_age_seconds = %v, want 1.5", got)
+	}
+
+	successCounter := outboxPublishedTotal.WithLabelValues("success")
+	successBefore := counterValue(t, successCounter)
+	observeOutboxPublished("success")
+	if got := counterValue(t, successCounter) - successBefore; got != 1 {
+		t.Errorf("outbox_published_total{result=success} delta = %v, want 1", got)
+	}
+
+	errorCounter := outboxPublishedTotal.WithLabelValues("error")
+	errorBefore := counterValue(t, errorCounter)
+	observeOutboxPublished("error")
+	if got := counterValue(t, errorCounter) - errorBefore; got != 1 {
+		t.Errorf("outbox_published_total{result=error} delta = %v, want 1", got)
+	}
+}
+
+func newTestRelay(t *testing.T, repo Repository, publisher Publisher) *Relay {
+	t.Helper()
+
+	relay, err := NewRelay(repo, publisher, RelayConfig{
+		RelayID: "relay-test",
+		Logger:  discardLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewRelay() error = %v", err)
+	}
+
+	return relay
+}
+
+func newDeliveryEvent(t *testing.T, channel notification.Channel) notification.OutboxEvent {
+	t.Helper()
+
+	messageID := uuid.New()
+	notificationID := uuid.New()
+	message := broker.Message{
+		Version:        broker.MessageVersion,
+		MessageID:      messageID,
+		NotificationID: notificationID,
+		Channel:        channel,
+		Attempt:        1,
+	}
+	payload, err := json.Marshal(testEnvelope{Message: message})
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+
+	return notification.OutboxEvent{
+		ID:            int64(len(messageID)),
+		MessageID:     messageID,
+		AggregateType: "notification",
+		AggregateID:   notificationID,
+		EventType:     eventTypeDelivery,
+		Payload:       payload,
+	}
+}
+
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func pointer(value string) *string {
+	return &value
+}
+
+func gaugeValue(t *testing.T, gauge prometheus.Gauge) float64 {
+	t.Helper()
+
+	var metric dto.Metric
+	if err := gauge.Write(&metric); err != nil {
+		t.Fatalf("gauge.Write() error = %v", err)
+	}
+
+	return metric.GetGauge().GetValue()
+}
+
+func counterValue(t *testing.T, counter prometheus.Counter) float64 {
+	t.Helper()
+
+	var metric dto.Metric
+	if err := counter.Write(&metric); err != nil {
+		t.Fatalf("counter.Write() error = %v", err)
+	}
+
+	return metric.GetCounter().GetValue()
+}

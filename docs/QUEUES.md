@@ -131,6 +131,24 @@ Consumer открывает отдельный channel на каждый экз�
 | `broker_consume_total` | `result` | Обработка: `ack`, `nack`, `error` |
 | `broker_reconnects_total` | - | Переподключения к broker |
 
+## Outbox relay
+
+Relay забирает готовые события через один `UPDATE` с `FOR UPDATE SKIP LOCKED` и lease-полями `claimed_at`/`claimed_by`. Транзакция не удерживается на время публикации: claim фиксируется сразу, а зависшие lease старше 5 минут возвращает janitor.
+
+Публикация идёт в `notify.delivery`, `notify.retry` или `notify.dlx` по `event_type`, с routing key канала и заголовками из payload. `published_at` ставится только после publisher confirm; для события `delivery` той же транзакцией статус уведомления переводится из `scheduled` в `pending`.
+
+Ошибка публикации увеличивает `attempts`, сохраняет `last_error`, очищает lease и переносит `available_at` на `min(2^attempts * 1s, 1m)` плюс jitter до 500 мс. Событие не теряется: следующий проход заберёт его после backoff, падение между publish и update даёт at-least-once дубль.
+
+Janitor запускается раз в минуту под `pg_try_advisory_xact_lock`: снимает зависшие claim, удаляет опубликованные строки старше `RETENTION_OUTBOX` и истёкшие ключи идемпотентности.
+
+Метрики outbox:
+
+| Метрика | Labels | Смысл |
+|---|---|---|
+| `outbox_pending` | - | Число неопубликованных событий |
+| `outbox_oldest_age_seconds` | - | Возраст самой старой готовой к публикации строки |
+| `outbox_published_total` | `result` | Публикации: `success`, `error` |
+
 ## Декларация
 
 Сервисы вызывают один builder с одинаковым `RETRY_DELAYS` и идемпотентно объявляют exchanges, queues и bindings при старте. Повторная декларация с теми же аргументами завершается успешно.

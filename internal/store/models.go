@@ -58,6 +58,8 @@ type Outbox struct {
 	Attempts      int32              `json:"attempts"`
 	LastError     pgtype.Text        `json:"last_error"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	ClaimedAt     pgtype.Timestamptz `json:"claimed_at"`
+	ClaimedBy     pgtype.Text        `json:"claimed_by"`
 }
 
 type Template struct {

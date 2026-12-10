@@ -11,6 +11,72 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const claimOutbox = `-- name: ClaimOutbox :many
+UPDATE outbox
+SET claimed_at = now(), claimed_by = $1
+WHERE id IN (
+  SELECT id FROM outbox
+  WHERE published_at IS NULL
+    AND claimed_at IS NULL
+    AND available_at <= now()
+  ORDER BY available_at, id
+  LIMIT $2::int
+  FOR UPDATE SKIP LOCKED
+)
+RETURNING id, message_id, aggregate_type, aggregate_id, event_type, payload, trace_parent, available_at, published_at, attempts, last_error, created_at, claimed_at, claimed_by
+`
+
+type ClaimOutboxParams struct {
+	ClaimedBy pgtype.Text `json:"claimed_by"`
+	BatchSize int32       `json:"batch_size"`
+}
+
+func (q *Queries) ClaimOutbox(ctx context.Context, arg ClaimOutboxParams) ([]Outbox, error) {
+	rows, err := q.db.Query(ctx, claimOutbox, arg.ClaimedBy, arg.BatchSize)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Outbox{}
+	for rows.Next() {
+		var i Outbox
+		if err := rows.Scan(
+			&i.ID,
+			&i.MessageID,
+			&i.AggregateType,
+			&i.AggregateID,
+			&i.EventType,
+			&i.Payload,
+			&i.TraceParent,
+			&i.AvailableAt,
+			&i.PublishedAt,
+			&i.Attempts,
+			&i.LastError,
+			&i.CreatedAt,
+			&i.ClaimedAt,
+			&i.ClaimedBy,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const countPendingOutbox = `-- name: CountPendingOutbox :one
+SELECT count(*) FROM outbox WHERE published_at IS NULL
+`
+
+func (q *Queries) CountPendingOutbox(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countPendingOutbox)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createOutboxEvent = `-- name: CreateOutboxEvent :one
 INSERT INTO outbox (
     message_id,
@@ -28,7 +94,7 @@ INSERT INTO outbox (
     $5,
     $6,
     $7
-) RETURNING id, message_id, aggregate_type, aggregate_id, event_type, payload, trace_parent, available_at, published_at, attempts, last_error, created_at
+) RETURNING id, message_id, aggregate_type, aggregate_id, event_type, payload, trace_parent, available_at, published_at, attempts, last_error, created_at, claimed_at, claimed_by
 `
 
 type CreateOutboxEventParams struct {
@@ -65,6 +131,8 @@ func (q *Queries) CreateOutboxEvent(ctx context.Context, arg CreateOutboxEventPa
 		&i.Attempts,
 		&i.LastError,
 		&i.CreatedAt,
+		&i.ClaimedAt,
+		&i.ClaimedBy,
 	)
 	return i, err
 }
@@ -83,54 +151,29 @@ func (q *Queries) DeletePublishedOutboxBefore(ctx context.Context, before pgtype
 	return result.RowsAffected(), nil
 }
 
-const lockDueOutbox = `-- name: LockDueOutbox :many
-SELECT id, message_id, aggregate_type, aggregate_id, event_type, payload, trace_parent, available_at, published_at, attempts, last_error, created_at
-FROM outbox
-WHERE published_at IS NULL
-  AND available_at <= now()
-ORDER BY available_at, id
-LIMIT $1::int
-FOR UPDATE SKIP LOCKED
+const markNotificationPending = `-- name: MarkNotificationPending :execrows
+UPDATE notifications
+SET status = 'pending',
+    updated_at = now()
+WHERE id = $1
+  AND status = 'scheduled'
 `
 
-func (q *Queries) LockDueOutbox(ctx context.Context, batchSize int32) ([]Outbox, error) {
-	rows, err := q.db.Query(ctx, lockDueOutbox, batchSize)
+func (q *Queries) MarkNotificationPending(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, markNotificationPending, id)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	defer rows.Close()
-	items := []Outbox{}
-	for rows.Next() {
-		var i Outbox
-		if err := rows.Scan(
-			&i.ID,
-			&i.MessageID,
-			&i.AggregateType,
-			&i.AggregateID,
-			&i.EventType,
-			&i.Payload,
-			&i.TraceParent,
-			&i.AvailableAt,
-			&i.PublishedAt,
-			&i.Attempts,
-			&i.LastError,
-			&i.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+	return result.RowsAffected(), nil
 }
 
 const markOutboxFailed = `-- name: MarkOutboxFailed :execrows
 UPDATE outbox
 SET attempts = attempts + 1,
     last_error = $1,
-    available_at = $2
+    available_at = $2,
+    claimed_at = NULL,
+    claimed_by = NULL
 WHERE id = $3
   AND published_at IS NULL
 `
@@ -152,7 +195,9 @@ func (q *Queries) MarkOutboxFailed(ctx context.Context, arg MarkOutboxFailedPara
 const markOutboxPublished = `-- name: MarkOutboxPublished :execrows
 UPDATE outbox
 SET published_at = now(),
-    last_error = NULL
+    last_error = NULL,
+    claimed_at = NULL,
+    claimed_by = NULL
 WHERE id = $1
   AND published_at IS NULL
 `
@@ -163,4 +208,46 @@ func (q *Queries) MarkOutboxPublished(ctx context.Context, id int64) (int64, err
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const oldestDueOutboxAgeSeconds = `-- name: OldestDueOutboxAgeSeconds :one
+SELECT COALESCE(EXTRACT(EPOCH FROM now() - min(available_at)), 0)::double precision
+FROM outbox
+WHERE published_at IS NULL
+  AND available_at <= now()
+`
+
+func (q *Queries) OldestDueOutboxAgeSeconds(ctx context.Context) (float64, error) {
+	row := q.db.QueryRow(ctx, oldestDueOutboxAgeSeconds)
+	var column_1 float64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const releaseStaleOutboxClaims = `-- name: ReleaseStaleOutboxClaims :execrows
+UPDATE outbox
+SET claimed_at = NULL,
+    claimed_by = NULL
+WHERE published_at IS NULL
+  AND claimed_at IS NOT NULL
+  AND claimed_at < $1::timestamptz
+`
+
+func (q *Queries) ReleaseStaleOutboxClaims(ctx context.Context, staleBefore pgtype.Timestamptz) (int64, error) {
+	result, err := q.db.Exec(ctx, releaseStaleOutboxClaims, staleBefore)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const tryOutboxJanitorLock = `-- name: TryOutboxJanitorLock :one
+SELECT pg_try_advisory_xact_lock(hashtextextended('outbox_janitor', 0))
+`
+
+func (q *Queries) TryOutboxJanitorLock(ctx context.Context) (bool, error) {
+	row := q.db.QueryRow(ctx, tryOutboxJanitorLock)
+	var pg_try_advisory_xact_lock bool
+	err := row.Scan(&pg_try_advisory_xact_lock)
+	return pg_try_advisory_xact_lock, err
 }

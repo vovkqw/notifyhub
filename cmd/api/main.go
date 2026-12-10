@@ -57,7 +57,10 @@ func run() error {
 	}
 
 	notificationStore := store.NewStore(pool)
-	notificationService := notification.NewService(notificationStore)
+	notificationService := notification.NewService(
+		notificationStore,
+		notification.WithIdempotencyTTL(cfg.IdempotencyTTL),
+	)
 
 	webhookEndpointRepository := postgres.NewWebhookEndpointRepository(notificationStore)
 	webhookEndpointService, err := notification.NewWebhookEndpointService(

@@ -24,6 +24,15 @@ go run ./cmd/api
 
 HTTP слушает `:8081`, gRPC - `:50051`, метрики - `:9191`. Переменные в `.env.example` предназначены только для локальной разработки.
 
+Отдельный процесс relay публикует outbox в RabbitMQ:
+
+```sh
+set -a; . ./.env; set +a
+METRICS_ADDR=:9192 go run ./cmd/outbox
+```
+
+При запуске рядом с API задайте outbox другой `METRICS_ADDR`, чтобы не конфликтовать за порт. `SIGTERM` завершает relay после текущей пачки; janitor раз в минуту очищает зависшие claim и устаревшие записи.
+
 ## Требования
 
 Go 1.27, Docker Desktop с Docker Compose, GNU make.

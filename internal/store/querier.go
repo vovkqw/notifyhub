@@ -12,6 +12,8 @@ import (
 
 type Querier interface {
 	CancelNotification(ctx context.Context, id pgtype.UUID) (Notification, error)
+	ClaimOutbox(ctx context.Context, arg ClaimOutboxParams) ([]Outbox, error)
+	CountPendingOutbox(ctx context.Context) (int64, error)
 	CountWebhookEndpoints(ctx context.Context) (int64, error)
 	CreateIdempotencyKey(ctx context.Context, arg CreateIdempotencyKeyParams) (IdempotencyKey, error)
 	CreateNotification(ctx context.Context, arg CreateNotificationParams) (Notification, error)
@@ -28,10 +30,13 @@ type Querier interface {
 	ListNotificationAttempts(ctx context.Context, notificationID pgtype.UUID) ([]NotificationAttempt, error)
 	ListNotifications(ctx context.Context, arg ListNotificationsParams) ([]Notification, error)
 	ListWebhookEndpoints(ctx context.Context) ([]WebhookEndpoint, error)
-	LockDueOutbox(ctx context.Context, batchSize int32) ([]Outbox, error)
 	LockWebhookEndpointsLimit(ctx context.Context) error
+	MarkNotificationPending(ctx context.Context, id pgtype.UUID) (int64, error)
 	MarkOutboxFailed(ctx context.Context, arg MarkOutboxFailedParams) (int64, error)
 	MarkOutboxPublished(ctx context.Context, id int64) (int64, error)
+	OldestDueOutboxAgeSeconds(ctx context.Context) (float64, error)
+	ReleaseStaleOutboxClaims(ctx context.Context, staleBefore pgtype.Timestamptz) (int64, error)
+	TryOutboxJanitorLock(ctx context.Context) (bool, error)
 	UpdateNotificationResult(ctx context.Context, arg UpdateNotificationResultParams) (int64, error)
 }
 

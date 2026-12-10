@@ -35,6 +35,8 @@ func setEnv(t *testing.T, overrides map[string]string) {
 		"WEBHOOK_ALLOW_PRIVATE":       "",
 		"OUTBOX_POLL_INTERVAL":        "",
 		"OUTBOX_BATCH_SIZE":           "",
+		"RETENTION_OUTBOX":            "",
+		"IDEMPOTENCY_TTL":             "",
 		"WORKER_CONCURRENCY":          "",
 		"WORKER_PREFETCH":             "",
 		"RETRY_DELAYS":                "",
@@ -69,6 +71,8 @@ func TestLoadValid(t *testing.T) {
 		"WEBHOOK_ALLOW_PRIVATE":       "false",
 		"OUTBOX_POLL_INTERVAL":        "250ms",
 		"OUTBOX_BATCH_SIZE":           "100",
+		"RETENTION_OUTBOX":            "72h",
+		"IDEMPOTENCY_TTL":             "12h",
 		"WORKER_CONCURRENCY":          "4",
 		"WORKER_PREFETCH":             "16",
 		"RETRY_DELAYS":                "1s, 2s, 1m",
@@ -125,6 +129,12 @@ func TestLoadValid(t *testing.T) {
 	}
 	if cfg.OutboxBatchSize != 100 {
 		t.Errorf("OutboxBatchSize = %d, want 100", cfg.OutboxBatchSize)
+	}
+	if cfg.RetentionOutbox != 72*time.Hour {
+		t.Errorf("RetentionOutbox = %v, want 72h", cfg.RetentionOutbox)
+	}
+	if cfg.IdempotencyTTL != 12*time.Hour {
+		t.Errorf("IdempotencyTTL = %v, want 12h", cfg.IdempotencyTTL)
 	}
 	if cfg.WorkerConcurrency != 4 {
 		t.Errorf("WorkerConcurrency = %d, want 4", cfg.WorkerConcurrency)
@@ -184,6 +194,12 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.OutboxBatchSize != 50 {
 		t.Errorf("OutboxBatchSize = %d, want 50", cfg.OutboxBatchSize)
+	}
+	if cfg.RetentionOutbox != 168*time.Hour {
+		t.Errorf("RetentionOutbox = %v, want 168h", cfg.RetentionOutbox)
+	}
+	if cfg.IdempotencyTTL != 24*time.Hour {
+		t.Errorf("IdempotencyTTL = %v, want 24h", cfg.IdempotencyTTL)
 	}
 	if cfg.WorkerConcurrency != 8 {
 		t.Errorf("WorkerConcurrency = %d, want 8", cfg.WorkerConcurrency)

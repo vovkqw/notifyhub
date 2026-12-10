@@ -145,6 +145,8 @@ type OutboxEvent struct {
 	TraceParent   *string
 	AvailableAt   time.Time
 	PublishedAt   *time.Time
+	ClaimedAt     *time.Time
+	ClaimedBy     *string
 	Attempts      int
 	LastError     *string
 	CreatedAt     time.Time

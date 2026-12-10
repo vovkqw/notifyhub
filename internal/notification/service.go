@@ -27,11 +27,13 @@ const (
 	maxPayloadBytes         = 32768
 	maxScheduleAhead        = 30 * 24 * time.Hour
 	scheduledThreshold      = time.Second
-	idempotencyTTL          = 24 * time.Hour
-	uniqueViolationCode     = "23505"
 	defaultPageSize         = 20
 	maxPageSize             = 100
+	uniqueViolationCode     = "23505"
 )
+
+// defaultIdempotencyTTL - срок жизни ключа идемпотентности по умолчанию.
+const defaultIdempotencyTTL = 24 * time.Hour
 
 // CreateInput - проверенный входной объект домена для создания уведомления.
 type CreateInput struct {
@@ -45,13 +47,37 @@ type CreateInput struct {
 
 // Service реализует создание уведомлений и правила идемпотентности.
 type Service struct {
-	store *store.Store
-	now   func() time.Time
+	store          *store.Store
+	now            func() time.Time
+	idempotencyTTL time.Duration
+}
+
+// Option настраивает Service при создании.
+type Option func(*Service)
+
+// WithIdempotencyTTL задаёт срок жизни ключа идемпотентности.
+// Неположительное значение игнорируется.
+func WithIdempotencyTTL(ttl time.Duration) Option {
+	return func(s *Service) {
+		if ttl > 0 {
+			s.idempotencyTTL = ttl
+		}
+	}
 }
 
 // NewService собирает Service поверх s.
-func NewService(s *store.Store) *Service {
-	return &Service{store: s, now: time.Now}
+func NewService(s *store.Store, opts ...Option) *Service {
+	service := &Service{
+		store:          s,
+		now:            time.Now,
+		idempotencyTTL: defaultIdempotencyTTL,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(service)
+		}
+	}
+	return service
 }
 
 // Create валидирует запрос, определяет target и атомарно сохраняет уведомление,
@@ -70,7 +96,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Notification, err
 	}
 
 	messageID := uuid.New()
-	expiresAt := now.Add(idempotencyTTL)
+	expiresAt := now.Add(s.idempotencyTTL)
 	traceParent := traceParentFromContext(ctx)
 
 	var created store.Notification
