@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -18,6 +17,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/vovkqw/notifyhub/internal/store"
@@ -344,9 +345,22 @@ func TestCreateIntegrationTraceParent(t *testing.T) {
 	key := integrationKey()
 	email := integrationEmail()
 
-	previous := otel.GetTextMapPropagator()
+	previousProvider := otel.GetTracerProvider()
+	previousPropagator := otel.GetTextMapPropagator()
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSpanProcessor(recorder),
+	)
+	otel.SetTracerProvider(provider)
 	otel.SetTextMapPropagator(propagation.TraceContext{})
-	t.Cleanup(func() { otel.SetTextMapPropagator(previous) })
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousProvider)
+		otel.SetTextMapPropagator(previousPropagator)
+		if err := provider.Shutdown(context.Background()); err != nil {
+			t.Errorf("shutdown tracer provider: %v", err)
+		}
+	})
 
 	traceID, err := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
 	if err != nil {
@@ -373,10 +387,60 @@ func TestCreateIntegrationTraceParent(t *testing.T) {
 	}
 	t.Cleanup(func() { cleanupCreate(t, pool, key, notification.ID) })
 
+	var createSpans []sdktrace.ReadOnlySpan
+	for _, ended := range recorder.Ended() {
+		if ended.Name() == "notification.create" {
+			createSpans = append(createSpans, ended)
+		}
+	}
+	if len(createSpans) != 1 {
+		t.Fatalf("notification.create spans = %d, want 1", len(createSpans))
+	}
+	createSpan := createSpans[0]
+
+	parent := createSpan.Parent()
+	if parent.TraceID() != traceID {
+		t.Errorf("create span parent trace ID = %s, want %s", parent.TraceID(), traceID)
+	}
+	if parent.SpanID() != spanID {
+		t.Errorf("create span parent span ID = %s, want %s", parent.SpanID(), spanID)
+	}
+
+	attributes := make(map[string]string, len(createSpan.Attributes()))
+	for _, attr := range createSpan.Attributes() {
+		attributes[string(attr.Key)] = attr.Value.AsString()
+	}
+	if got := attributes["notification.channel"]; got != string(ChannelEmail) {
+		t.Errorf("notification.channel = %q, want %q", got, ChannelEmail)
+	}
+	if got := attributes["notification.id"]; got != notification.ID.String() {
+		t.Errorf("notification.id = %q, want %s", got, notification.ID)
+	}
+
 	outbox := readOutbox(t, pool, notification.ID)
-	want := fmt.Sprintf("00-%s-%s-01", traceID, spanID)
-	if !outbox.TraceParent.Valid || outbox.TraceParent.String != want {
-		t.Errorf("trace_parent = %v, want %q", outbox.TraceParent.String, want)
+	if !outbox.TraceParent.Valid {
+		t.Fatal("outbox trace_parent is NULL")
+	}
+
+	outboxContext := propagation.TraceContext{}.Extract(context.Background(), propagation.MapCarrier{
+		"traceparent": outbox.TraceParent.String,
+	})
+	outboxSpanContext := trace.SpanContextFromContext(outboxContext)
+	if !outboxSpanContext.IsValid() {
+		t.Fatalf("outbox trace_parent is invalid: %q", outbox.TraceParent.String)
+	}
+	if outboxSpanContext.TraceID() != traceID {
+		t.Errorf("outbox trace ID = %s, want %s", outboxSpanContext.TraceID(), traceID)
+	}
+	if outboxSpanContext.SpanID() != createSpan.SpanContext().SpanID() {
+		t.Errorf(
+			"outbox span ID = %s, want create span ID %s",
+			outboxSpanContext.SpanID(),
+			createSpan.SpanContext().SpanID(),
+		)
+	}
+	if outboxSpanContext.SpanID() == spanID {
+		t.Errorf("outbox span ID = incoming span ID %s, want child of notification.create", spanID)
 	}
 }
 

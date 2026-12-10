@@ -49,6 +49,10 @@ Timestamp принимается только в окне ±5 минут. `X-Not
 
 Ошибка представлена `ProviderError{Class, StatusCode, Message, Cause}`; при сетевой ошибке `StatusCode=0`. `ClassifyStatus` и `ClassifyError` фиксируют таблицу для worker.
 
+## Трассировка
+
+Вызов провайдера создаёт client-спан `provider.webhook`, дочерний к `worker.deliver`. Атрибуты спана содержат только `http.request.method`, `server.address`, `server.port` и `http.response.status_code`. Спан намеренно не содержит path и query URL, тело, payload, секрет, подпись и заголовки запроса. При ошибке спан получает статус Error с очищенным сообщением только из класса и HTTP-статуса; PII в телеметрию не включаются.
+
 ## Демо-приёмник
 
 `tools/webhook-receiver` проверяет подпись и timestamp, логирует только метаданные и отвечает заданным статусом:

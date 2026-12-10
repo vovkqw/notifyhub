@@ -96,10 +96,12 @@
 | `x-notification-id` | да | notification ID, совпадает с `notification_id` |
 | `x-channel` | да | `email` или `webhook` |
 | `x-attempt` | да | номер попытки |
-| `traceparent` | нет | W3C trace context |
+| `traceparent` | нет | W3C trace context producer-спана; worker извлекает его как parent для `worker.deliver` |
 | `x-last-error` | нет | текст последней ошибки, не более 512 байт |
 
 Публикация выполняется с `delivery_mode=2` (persistent), `mandatory=true` и publisher confirms. Consumer подтверждает сообщение вручную после commit транзакции в PostgreSQL.
+
+Для delivery-сообщений `traceparent` в очереди - это контекст спана `outbox.publish`, созданного relay от сохранённого в outbox `trace_parent`. Исходный `trace_parent` из `notification.create` остаётся в БД как parent события, а relay инжектирует в AMQP header уже свой producer-контекст через `broker.AMQPCarrier`. Worker извлекает `traceparent` из headers и создаёт consumer-спан `worker.deliver`; при отсутствии header начинает новый trace. Retry и DLQ публикуются с контекстом текущего `worker.deliver`, а если активного контекста нет - с исходным `traceparent`. TTL и dead-letter сохраняют headers.
 
 ## Retry flow
 
@@ -134,6 +136,8 @@ Worker классифицирует ошибку доставки как `transi
 10. Worker не использует `nack(requeue=true)`, поэтому горячего цикла нет. Если сохранение результата или публикация retry/DLQ завершились ошибкой, handler возвращает ошибку, сообщение остаётся unacked, а `Run` завершается с ошибкой; supervisor перезапускает consumer.
 
 Текст ошибки attempt ограничен 1 КиБ, значение `x-last-error` в retry/DLQ сообщении - 512 байтами. Poison-сообщение, которое не удалось разобрать, отклоняется `Nack(false, false)` и через `notify.dlx` попадает в `notify.dlq.<channel>`; `x-delivery-limit=20` страхует очередь.
+
+Retry и DLQ переносят trace-контекст: worker публикует сообщение с `traceparent` текущего спана `worker.deliver`, а при отсутствии активного контекста - с исходным `traceparent` входящего сообщения. TTL-очередь и dead-letter не сбрасывают headers, поэтому цепочка trace сохраняется между попытками.
 
 ## DLQ flow
 
@@ -175,7 +179,7 @@ Consumer открывает отдельный channel на каждый экз�
 
 Relay забирает готовые события через один `UPDATE` с `FOR UPDATE SKIP LOCKED` и lease-полями `claimed_at`/`claimed_by`. Транзакция не удерживается на время публикации: claim фиксируется сразу, а зависшие lease старше 5 минут возвращает janitor.
 
-Публикация идёт в `notify.delivery`, `notify.retry` или `notify.dlx` по `event_type`, с routing key канала и заголовками из payload. `published_at` ставится только после publisher confirm; для события `delivery` той же транзакцией статус уведомления переводится из `scheduled` в `pending`.
+Публикация идёт в `notify.delivery`, `notify.retry` или `notify.dlx` по `event_type`, с routing key канала и заголовками из payload. `published_at` ставится только после publisher confirm; для события `delivery` той же транзакцией статус уведомления переводится из `scheduled` в `pending`. Для каждого события relay создаёт producer-спан `outbox.publish` от `outbox.trace_parent`; в публикуемое сообщение через AMQP carrier инжектируется контекст этого спана, а при пустом значении используется исходный `trace_parent`.
 
 Ошибка публикации увеличивает `attempts`, сохраняет `last_error`, очищает lease и переносит `available_at` на `min(2^attempts * 1s, 1m)` плюс jitter до 500 мс. Событие не теряется: следующий проход заберёт его после backoff, падение между publish и update даёт at-least-once дубль.
 

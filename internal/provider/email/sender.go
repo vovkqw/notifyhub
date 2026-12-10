@@ -3,6 +3,7 @@ package email
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -13,6 +14,10 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/wneessen/go-mail"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const (
@@ -20,6 +25,7 @@ const (
 	tlsModeStartTLS = "starttls"
 	tlsModeTLS      = "tls"
 	successStatus   = 250
+	tracerName      = "github.com/vovkqw/notifyhub/internal/provider/email"
 )
 
 // Config - настройки SMTP-отправителя.
@@ -92,12 +98,28 @@ func NewSender(cfg Config) (*MailSender, error) {
 }
 
 // Send отправляет одно письмо и возвращает статус провайдера.
-func (s *MailSender) Send(ctx context.Context, message EmailMessage) (Result, error) {
+func (s *MailSender) Send(ctx context.Context, message EmailMessage) (result Result, err error) {
 	started := time.Now()
+
+	ctx, span := otel.Tracer(tracerName).Start(
+		ctx,
+		"provider.email",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(s.emailSpanAttributes(message)...),
+	)
+	defer func() {
+		span.SetAttributes(attribute.Int("smtp.status_code", result.ProviderStatus))
+		if err != nil {
+			text := emailSpanErrorText(err)
+			span.RecordError(errors.New(text))
+			span.SetStatus(codes.Error, text)
+		}
+		span.End()
+	}()
 
 	prepared, err := s.prepare(message)
 	if err != nil {
-		result := Result{Duration: time.Since(started)}
+		result = Result{Duration: time.Since(started)}
 		sendErr := &SendError{Class: ClassPermanent, Code: 0, Err: err}
 		s.logFailure(ctx, message, result, sendErr)
 		return result, sendErr
@@ -105,7 +127,7 @@ func (s *MailSender) Send(ctx context.Context, message EmailMessage) (Result, er
 
 	client, err := s.newClient()
 	if err != nil {
-		result := Result{Duration: time.Since(started)}
+		result = Result{Duration: time.Since(started)}
 		sendErr := &SendError{Class: ClassPermanent, Code: 0, Err: err}
 		s.logFailure(ctx, message, result, sendErr)
 		return result, sendErr
@@ -115,7 +137,7 @@ func (s *MailSender) Send(ctx context.Context, message EmailMessage) (Result, er
 	defer cancel()
 
 	sendErr := client.DialAndSendWithContext(sendCtx, prepared)
-	result := Result{Duration: time.Since(started)}
+	result = Result{Duration: time.Since(started)}
 	if sendErr != nil {
 		result.ProviderStatus = ErrorCode(sendErr)
 		wrapped := &SendError{
@@ -130,6 +152,32 @@ func (s *MailSender) Send(ctx context.Context, message EmailMessage) (Result, er
 	result.ProviderStatus = successStatus
 	s.logSuccess(ctx, message, result)
 	return result, nil
+}
+
+// emailSpanAttributes собирает безопасные атрибуты спана без темы, тела и получателя.
+func (s *MailSender) emailSpanAttributes(message EmailMessage) []attribute.KeyValue {
+	attrs := []attribute.KeyValue{
+		attribute.String("server.address", s.host),
+		attribute.Int("server.port", s.port),
+	}
+	if message.NotificationID != uuid.Nil {
+		attrs = append(attrs, attribute.String("notification.id", message.NotificationID.String()))
+	}
+	if deliveryID, ok := DeliveryIDFromMessageID(message.MessageID); ok {
+		attrs = append(attrs, attribute.String("delivery.message_id", deliveryID.String()))
+	}
+
+	return attrs
+}
+
+// emailSpanErrorText возвращает безопасный текст ошибки только с классом и кодом.
+func emailSpanErrorText(err error) string {
+	class := "transient"
+	if Classify(err) == ClassPermanent {
+		class = "permanent"
+	}
+
+	return fmt.Sprintf("email send failed: class=%s code=%d", class, ErrorCode(err))
 }
 
 // prepare проверяет сообщение и собирает go-mail сообщение.

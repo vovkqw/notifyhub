@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,9 +15,15 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	webhookguard "github.com/vovkqw/notifyhub/internal/webhook"
 )
+
+const tracerName = "github.com/vovkqw/notifyhub/internal/provider/webhook"
 
 // NewSender проверяет конфигурацию и создаёт HTTP-отправителя.
 func NewSender(cfg Config) (*HTTPSender, error) {
@@ -53,11 +60,29 @@ func NewSender(cfg Config) (*HTTPSender, error) {
 }
 
 // Send отправляет одно webhook-сообщение и возвращает статус провайдера.
-func (s *HTTPSender) Send(ctx context.Context, message WebhookMessage) (Result, error) {
+func (s *HTTPSender) Send(ctx context.Context, message WebhookMessage) (result Result, err error) {
 	started := time.Now()
 
+	ctx, span := otel.Tracer(tracerName).Start(
+		ctx,
+		"provider.webhook",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(webhookSpanAttributes(message.URL)...),
+	)
+	defer func() {
+		if result.ProviderStatus > 0 {
+			span.SetAttributes(attribute.Int("http.response.status_code", result.ProviderStatus))
+		}
+		if err != nil {
+			text := webhookSpanErrorText(err)
+			span.RecordError(errors.New(text))
+			span.SetStatus(codes.Error, text)
+		}
+		span.End()
+	}()
+
 	if err := validateMessage(message, s.guard); err != nil {
-		result := Result{Duration: time.Since(started)}
+		result = Result{Duration: time.Since(started)}
 		sendErr := &ProviderError{Class: Permanent, Message: safeErrorText(err), Cause: err}
 		s.log(ctx, message, result, sendErr, "")
 		return result, sendErr
@@ -73,7 +98,7 @@ func (s *HTTPSender) Send(ctx context.Context, message WebhookMessage) (Result, 
 		bytes.NewReader(message.Body),
 	)
 	if err != nil {
-		result := Result{Duration: time.Since(started)}
+		result = Result{Duration: time.Since(started)}
 		sendErr := &ProviderError{Class: Permanent, Message: safeErrorText(err), Cause: err}
 		s.log(ctx, message, result, sendErr, signature)
 		return result, sendErr
@@ -91,7 +116,7 @@ func (s *HTTPSender) Send(ctx context.Context, message WebhookMessage) (Result, 
 		if response != nil && response.Body != nil {
 			_ = response.Body.Close()
 		}
-		result := Result{Duration: time.Since(started)}
+		result = Result{Duration: time.Since(started)}
 		sendErr := &ProviderError{
 			Class:   ClassifyError(err),
 			Message: safeErrorText(err),
@@ -105,7 +130,7 @@ func (s *HTTPSender) Send(ctx context.Context, message WebhookMessage) (Result, 
 	}()
 
 	body, readErr := io.ReadAll(io.LimitReader(response.Body, MaxResponseBytes))
-	result := Result{ProviderStatus: response.StatusCode, Duration: time.Since(started)}
+	result = Result{ProviderStatus: response.StatusCode, Duration: time.Since(started)}
 	if readErr != nil {
 		sendErr := &ProviderError{
 			Class:      Transient,
@@ -133,6 +158,57 @@ func (s *HTTPSender) Send(ctx context.Context, message WebhookMessage) (Result, 
 	}
 	s.log(ctx, message, result, sendErr, signature)
 	return result, sendErr
+}
+
+// webhookSpanAttributes собирает безопасные атрибуты спана без пути, query и заголовков.
+func webhookSpanAttributes(rawURL string) []attribute.KeyValue {
+	attrs := []attribute.KeyValue{
+		attribute.String("http.request.method", http.MethodPost),
+	}
+
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return attrs
+	}
+	if host := parsed.Hostname(); host != "" {
+		attrs = append(attrs, attribute.String("server.address", host))
+	}
+	if port := webhookSpanPort(parsed); port > 0 {
+		attrs = append(attrs, attribute.Int("server.port", port))
+	}
+
+	return attrs
+}
+
+// webhookSpanPort возвращает порт URL или стандартный порт схемы.
+func webhookSpanPort(parsed *url.URL) int {
+	if value := parsed.Port(); value != "" {
+		port, err := strconv.Atoi(value)
+		if err == nil && port > 0 && port <= 65535 {
+			return port
+		}
+		return 0
+	}
+
+	switch strings.ToLower(parsed.Scheme) {
+	case "http":
+		return 80
+	case "https":
+		return 443
+	default:
+		return 0
+	}
+}
+
+// webhookSpanErrorText возвращает безопасный текст ошибки только с классом и статусом.
+func webhookSpanErrorText(err error) string {
+	class := classLabel(ClassifyError(err))
+	var providerErr *ProviderError
+	if errors.As(err, &providerErr) && providerErr.StatusCode > 0 {
+		return fmt.Sprintf("webhook send failed: class=%s status=%d", class, providerErr.StatusCode)
+	}
+
+	return fmt.Sprintf("webhook send failed: class=%s", class)
 }
 
 // validateMessage проверяет URL, секрет, ID сообщения и тело.

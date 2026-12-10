@@ -9,6 +9,7 @@ import (
 	notifyv1 "github.com/vovkqw/notifyhub/gen/notify/v1"
 	"github.com/vovkqw/notifyhub/internal/config"
 	"github.com/vovkqw/notifyhub/internal/notification"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -66,6 +67,7 @@ func NewServer(cfg config.Config, logger *slog.Logger, opts ...ServerOption) (*S
 	}
 
 	grpcServer := grpc.NewServer(
+		grpc.StatsHandler(otelgrpc.NewServerHandler()),
 		grpc.ChainUnaryInterceptor(
 			recoveryInterceptor(logger),
 			requestIDInterceptor(),

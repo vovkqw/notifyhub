@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/mail"
 	"net/url"
@@ -30,6 +31,8 @@ const (
 	defaultRetention            = 168 * time.Hour
 	defaultRetentionReplayAudit = 90 * 24 * time.Hour
 	defaultIdempotencyTTL       = 24 * time.Hour
+	defaultSampleRatio          = 0.1
+	defaultDevSampleRatio       = 1.0
 )
 
 // Config описывает проверенную конфигурацию времени выполнения.
@@ -59,6 +62,7 @@ type Config struct {
 	DeliveryTimeout      time.Duration
 	ShutdownTimeout      time.Duration
 	OTELExporterEndpoint string
+	OTELSampleRatio      float64
 	LogLevel             string
 	LogAddSource         bool
 }
@@ -179,6 +183,13 @@ func Load() (Config, error) {
 
 	cfg.OTELExporterEndpoint = getenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 
+	sampleRatioDefault := defaultSampleRatio
+	if cfg.AppEnv == "dev" {
+		sampleRatioDefault = defaultDevSampleRatio
+	}
+	cfg.OTELSampleRatio, err = ratioEnv("OTEL_SAMPLE_RATIO", sampleRatioDefault)
+	add(err)
+
 	cfg.LogLevel = strings.ToLower(strings.TrimSpace(getenv("LOG_LEVEL", defaultLogLevel)))
 	switch cfg.LogLevel {
 	case "debug", "info", "warn", "error":
@@ -296,6 +307,21 @@ func boolEnv(name string, fallback bool) (bool, error) {
 	value, err := strconv.ParseBool(raw)
 	if err != nil {
 		return false, fmt.Errorf("%s: parse bool: %w", name, err)
+	}
+	return value, nil
+}
+
+func ratioEnv(name string, fallback float64) (float64, error) {
+	raw := strings.TrimSpace(getenv(name, ""))
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s: parse float: %w", name, err)
+	}
+	if math.IsNaN(value) || value < 0 || value > 1 {
+		return 0, fmt.Errorf("%s: must be between 0 and 1", name)
 	}
 	return value, nil
 }

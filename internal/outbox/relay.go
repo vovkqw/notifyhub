@@ -14,9 +14,14 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rabbitmq/amqp091-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/vovkqw/notifyhub/internal/broker"
 	"github.com/vovkqw/notifyhub/internal/notification"
+	"github.com/vovkqw/notifyhub/internal/observability"
 )
 
 const (
@@ -34,6 +39,8 @@ const (
 	eventTypeDLQ          = "dlq"
 	jsonContentType       = "application/json"
 	retryRoutingKeyPrefix = "retry."
+	outboxTracerName      = "github.com/vovkqw/notifyhub/internal/outbox"
+	outboxPublishSpanName = "outbox.publish"
 )
 
 // Publisher - контракт публикации сообщений в RabbitMQ.
@@ -221,6 +228,15 @@ func (r *Relay) processEvents(ctx context.Context, events []notification.OutboxE
 // processEvent публикует одно событие. true означает успешную публикацию;
 // ошибки фиксации результата в БД логируются и не меняют это значение.
 func (r *Relay) processEvent(ctx context.Context, event notification.OutboxEvent) bool {
+	traceparent := textValue(event.TraceParent)
+	parentCtx := observability.ContextFromTraceparent(ctx, traceparent)
+
+	spanCtx, span := otel.Tracer(outboxTracerName).Start(
+		parentCtx,
+		outboxPublishSpanName,
+		trace.WithSpanKind(trace.SpanKindProducer),
+	)
+
 	route, err := routeEvent(event)
 	notificationID := event.AggregateID
 	if err == nil && route.message.NotificationID != uuid.Nil {
@@ -234,24 +250,58 @@ func (r *Relay) processEvent(ctx context.Context, event notification.OutboxEvent
 		slog.String("event_type", event.EventType),
 		slog.Int("attempt", event.Attempts+1),
 	}
+	if span.SpanContext().IsValid() {
+		attrs = append(attrs, slog.String("trace_id", span.SpanContext().TraceID().String()))
+	}
+
+	span.SetAttributes(
+		attribute.String("messaging.system", "rabbitmq"),
+		attribute.String("messaging.operation", "publish"),
+		attribute.Int64("outbox.id", event.ID),
+		attribute.String("outbox.event_type", event.EventType),
+		attribute.String("messaging.message.id", event.MessageID.String()),
+		attribute.String("notification.id", notificationID.String()),
+		attribute.Int("delivery.attempt", event.Attempts+1),
+	)
 
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		span.End()
 		r.failEvent(ctx, event, err, attrs)
 		return false
+	}
+
+	span.SetAttributes(
+		attribute.String("messaging.destination.name", route.exchange),
+		attribute.String("messaging.destination.routing_key", route.routingKey),
+		attribute.String("delivery.channel", string(route.message.Channel)),
+	)
+
+	headers := route.message.Headers("", route.lastError)
+	carrier := broker.AMQPCarrier(headers)
+	otel.GetTextMapPropagator().Inject(spanCtx, carrier)
+	if carrier.Get(broker.HeaderTraceparent) == "" && traceparent != "" {
+		carrier.Set(broker.HeaderTraceparent, traceparent)
 	}
 
 	publishCtx, cancel := context.WithTimeout(ctx, r.publishTimeout)
 	err = r.publisher.Publish(publishCtx, route.exchange, route.routingKey, amqp091.Publishing{
 		ContentType: jsonContentType,
 		MessageId:   event.MessageID.String(),
-		Headers:     route.message.Headers(textValue(event.TraceParent), route.lastError),
+		Headers:     headers,
 		Body:        event.Payload,
 	})
 	cancel()
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+		span.End()
 		r.failEvent(ctx, event, err, attrs)
 		return false
 	}
+	span.SetStatus(codes.Ok, "")
+	span.End()
 
 	markCtx, cancel := context.WithTimeout(ctx, r.markTimeout)
 	markErr := r.repo.MarkPublished(markCtx, event)

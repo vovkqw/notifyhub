@@ -12,6 +12,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/wneessen/go-mail"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func newTestSender(t *testing.T, addr string, logger *slog.Logger) *MailSender {
@@ -440,4 +446,173 @@ func TestSendLogging(t *testing.T) {
 			}
 		})
 	}
+}
+
+func installEmailSpanRecorder(t *testing.T) *tracetest.SpanRecorder {
+	t.Helper()
+
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		if err := provider.Shutdown(context.Background()); err != nil {
+			t.Errorf("shutdown tracer provider: %v", err)
+		}
+	})
+
+	return recorder
+}
+
+func onlyEmailSpan(t *testing.T, recorder *tracetest.SpanRecorder) sdktrace.ReadOnlySpan {
+	t.Helper()
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("ended spans = %d, want 1", len(spans))
+	}
+	return spans[0]
+}
+
+func emailSpanAttributesByKey(span sdktrace.ReadOnlySpan) map[attribute.Key]attribute.Value {
+	attrs := make(map[attribute.Key]attribute.Value, len(span.Attributes()))
+	for _, attr := range span.Attributes() {
+		attrs[attr.Key] = attr.Value
+	}
+	return attrs
+}
+
+func assertEmailSpanTextSafe(t *testing.T, span sdktrace.ReadOnlySpan, values ...string) {
+	t.Helper()
+
+	var texts []string
+	for _, attr := range span.Attributes() {
+		texts = append(texts, string(attr.Key), attr.Value.String())
+	}
+	for _, event := range span.Events() {
+		texts = append(texts, event.Name)
+		for _, attr := range event.Attributes {
+			texts = append(texts, string(attr.Key), attr.Value.String())
+		}
+	}
+
+	text := strings.Join(texts, "\n")
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		if strings.Contains(text, value) {
+			t.Errorf("span contains sensitive value %q: %s", value, text)
+		}
+	}
+}
+
+func TestSendSpanSuccess(t *testing.T) {
+	server := startFakeSMTP(t, 0, 0)
+	sender := newTestSender(t, server.addr(), nil)
+	recorder := installEmailSpanRecorder(t)
+
+	notificationID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
+	deliveryID := uuid.MustParse("22222222-2222-4222-8222-222222222222")
+	message := EmailMessage{
+		To:             "user@example.com",
+		Subject:        "span subject",
+		TextBody:       "span body",
+		NotificationID: notificationID,
+		MessageID:      NewMessageID(deliveryID),
+	}
+
+	result, err := sender.Send(context.Background(), message)
+	if err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+	if result.ProviderStatus != successStatus {
+		t.Fatalf("ProviderStatus = %d, want %d", result.ProviderStatus, successStatus)
+	}
+	server.wait(t)
+
+	span := onlyEmailSpan(t, recorder)
+	if span.Name() != "provider.email" {
+		t.Errorf("span name = %q, want provider.email", span.Name())
+	}
+	if span.SpanKind() != trace.SpanKindClient {
+		t.Errorf("span kind = %v, want client", span.SpanKind())
+	}
+	if span.Status().Code == codes.Error {
+		t.Errorf("span status = %v, want non-error", span.Status())
+	}
+
+	attrs := emailSpanAttributesByKey(span)
+	if got := attrs["server.address"].AsString(); got != sender.host {
+		t.Errorf("server.address = %q, want %q", got, sender.host)
+	}
+	if got := attrs["server.port"].AsInt64(); got != int64(sender.port) {
+		t.Errorf("server.port = %d, want %d", got, sender.port)
+	}
+	if got := attrs["smtp.status_code"].AsInt64(); got != successStatus {
+		t.Errorf("smtp.status_code = %d, want %d", got, successStatus)
+	}
+	if got := attrs["notification.id"].AsString(); got != notificationID.String() {
+		t.Errorf("notification.id = %q, want %q", got, notificationID)
+	}
+	if got := attrs["delivery.message_id"].AsString(); got != deliveryID.String() {
+		t.Errorf("delivery.message_id = %q, want %q", got, deliveryID)
+	}
+	assertEmailSpanTextSafe(t, span, message.To, message.Subject, message.TextBody)
+}
+
+func TestSendSpanError(t *testing.T) {
+	const (
+		recipient     = "span-secret@example.com"
+		subjectMarker = "span-subject-marker"
+		bodyMarker    = "span-body-marker"
+	)
+
+	server := startFakeSMTP(t, 550, 0)
+	sender := newTestSender(t, server.addr(), nil)
+	recorder := installEmailSpanRecorder(t)
+
+	message := EmailMessage{
+		To:        recipient,
+		Subject:   subjectMarker,
+		TextBody:  bodyMarker,
+		MessageID: NewMessageID(uuid.MustParse("33333333-3333-4333-8333-333333333333")),
+	}
+
+	result, err := sender.Send(context.Background(), message)
+	if err == nil {
+		t.Fatal("Send() error = nil, want error")
+	}
+	if result.ProviderStatus != 550 {
+		t.Fatalf("ProviderStatus = %d, want 550", result.ProviderStatus)
+	}
+	server.wait(t)
+
+	span := onlyEmailSpan(t, recorder)
+	if span.Name() != "provider.email" {
+		t.Errorf("span name = %q, want provider.email", span.Name())
+	}
+	if span.SpanKind() != trace.SpanKindClient {
+		t.Errorf("span kind = %v, want client", span.SpanKind())
+	}
+	if span.Status().Code != codes.Error {
+		t.Errorf("span status = %v, want error", span.Status())
+	}
+	if !strings.Contains(span.Status().Description, "permanent") {
+		t.Errorf("span status description = %q, want class", span.Status().Description)
+	}
+	if !strings.Contains(span.Status().Description, "550") {
+		t.Errorf("span status description = %q, want code", span.Status().Description)
+	}
+	if len(span.Events()) == 0 {
+		t.Error("span has no recorded error event")
+	}
+
+	attrs := emailSpanAttributesByKey(span)
+	if got := attrs["smtp.status_code"].AsInt64(); got != 550 {
+		t.Errorf("smtp.status_code = %d, want 550", got)
+	}
+	assertEmailSpanTextSafe(t, span, recipient, subjectMarker, bodyMarker)
 }

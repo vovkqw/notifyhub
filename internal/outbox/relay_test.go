@@ -18,6 +18,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/rabbitmq/amqp091-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/vovkqw/notifyhub/internal/broker"
 	"github.com/vovkqw/notifyhub/internal/notification"
@@ -529,6 +536,247 @@ func TestRelayRunOncePublishesEvent(t *testing.T) {
 	}
 }
 
+func TestRelayProcessEventTracesPublish(t *testing.T) {
+	recorder := setupRelayTracing(t)
+	traceparent, parent := testParentSpanContext(t)
+
+	repo := &fakeRelayRepository{}
+	publisher := &fakePublisher{}
+	relay := newTestRelay(t, repo, publisher)
+
+	messageID := uuid.New()
+	notificationID := uuid.New()
+	email := "span-test@example.test"
+	secret := "span-test-secret"
+	payload, err := json.Marshal(map[string]any{
+		"v":               broker.MessageVersion,
+		"message_id":      messageID,
+		"notification_id": notificationID,
+		"channel":         notification.ChannelEmail,
+		"attempt":         2,
+		"email":           email,
+		"secret":          secret,
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+
+	event := notification.OutboxEvent{
+		ID:            42,
+		MessageID:     messageID,
+		AggregateType: "notification",
+		AggregateID:   notificationID,
+		EventType:     eventTypeDelivery,
+		Payload:       payload,
+		Attempts:      2,
+		TraceParent:   pointer(traceparent),
+	}
+	repo.events = []notification.OutboxEvent{event}
+
+	result, err := relay.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+	if result != (BatchResult{Claimed: 1, Published: 1, Failed: 0}) {
+		t.Errorf("RunOnce() result = %+v, want claimed/published 1", result)
+	}
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("recorded spans = %d, want 1", len(spans))
+	}
+	span := spans[0]
+	if span.Name() != outboxPublishSpanName {
+		t.Errorf("span name = %q, want %q", span.Name(), outboxPublishSpanName)
+	}
+	if span.SpanKind() != trace.SpanKindProducer {
+		t.Errorf("span kind = %v, want %v", span.SpanKind(), trace.SpanKindProducer)
+	}
+	if got := span.InstrumentationScope().Name; got != outboxTracerName {
+		t.Errorf("instrumentation scope = %q, want %q", got, outboxTracerName)
+	}
+	if got := span.Parent().TraceID(); got != parent.TraceID() {
+		t.Errorf("parent trace ID = %s, want %s", got, parent.TraceID())
+	}
+	if got := span.Parent().SpanID(); got != parent.SpanID() {
+		t.Errorf("parent span ID = %s, want %s", got, parent.SpanID())
+	}
+	if got := span.SpanContext().TraceID(); got != parent.TraceID() {
+		t.Errorf("span trace ID = %s, want %s", got, parent.TraceID())
+	}
+	if got := span.SpanContext().SpanID(); got == parent.SpanID() {
+		t.Errorf("span ID = %s, want a child span ID", got)
+	}
+	if status := span.Status(); status.Code != codes.Ok {
+		t.Errorf("span status = %v, want %v", status.Code, codes.Ok)
+	}
+
+	attrs := make(map[string]attribute.Value, len(span.Attributes()))
+	for _, attr := range span.Attributes() {
+		attrs[string(attr.Key)] = attr.Value
+	}
+
+	wantStringAttrs := map[string]string{
+		"messaging.system":                  "rabbitmq",
+		"messaging.operation":               "publish",
+		"outbox.event_type":                 eventTypeDelivery,
+		"messaging.message.id":              messageID.String(),
+		"notification.id":                   notificationID.String(),
+		"messaging.destination.name":        broker.ExchangeDelivery,
+		"messaging.destination.routing_key": string(notification.ChannelEmail),
+		"delivery.channel":                  string(notification.ChannelEmail),
+	}
+	for key, want := range wantStringAttrs {
+		value, ok := attrs[key]
+		if !ok {
+			t.Errorf("span attribute %q is missing", key)
+			continue
+		}
+		if got := value.AsString(); got != want {
+			t.Errorf("span attribute %q = %q, want %q", key, got, want)
+		}
+	}
+	if value, ok := attrs["outbox.id"]; !ok {
+		t.Error("span attribute outbox.id is missing")
+	} else if got := value.AsInt64(); got != event.ID {
+		t.Errorf("span attribute outbox.id = %d, want %d", got, event.ID)
+	}
+	if value, ok := attrs["delivery.attempt"]; !ok {
+		t.Error("span attribute delivery.attempt is missing")
+	} else if got := value.AsInt64(); got != int64(event.Attempts+1) {
+		t.Errorf("span attribute delivery.attempt = %d, want %d", got, event.Attempts+1)
+	}
+
+	sensitiveValues := []string{email, secret, string(event.Payload)}
+	for _, attr := range span.Attributes() {
+		key := strings.ToLower(string(attr.Key))
+		for _, forbidden := range []string{"email", "payload", "secret"} {
+			if strings.Contains(key, forbidden) {
+				t.Errorf("span attribute key %q looks sensitive", attr.Key)
+			}
+		}
+		value := attr.Value.String()
+		for _, sensitive := range sensitiveValues {
+			if strings.Contains(value, sensitive) {
+				t.Errorf("span attribute %q contains sensitive value %q", attr.Key, sensitive)
+			}
+		}
+	}
+
+	if len(publisher.calls) != 1 {
+		t.Fatalf("Publish() calls = %d, want 1", len(publisher.calls))
+	}
+	headers := publisher.calls[0].publishing.Headers
+	header, ok := headers[broker.HeaderTraceparent].(string)
+	if !ok || header == "" {
+		t.Fatalf("header %s = %v, want traceparent string", broker.HeaderTraceparent, headers[broker.HeaderTraceparent])
+	}
+	if header == traceparent {
+		t.Error("published traceparent = parent, want child span context")
+	}
+
+	childCtx := otel.GetTextMapPropagator().Extract(
+		context.Background(),
+		propagation.MapCarrier{broker.HeaderTraceparent: header},
+	)
+	child := trace.SpanContextFromContext(childCtx)
+	if !child.IsValid() {
+		t.Fatalf("published traceparent %q is invalid", header)
+	}
+	if got := child.TraceID(); got != parent.TraceID() {
+		t.Errorf("published trace ID = %s, want %s", got, parent.TraceID())
+	}
+	if got := child.SpanID(); got != span.SpanContext().SpanID() {
+		t.Errorf("published span ID = %s, want %s", got, span.SpanContext().SpanID())
+	}
+	if got := child.SpanID(); got == parent.SpanID() {
+		t.Errorf("published span ID = %s, want a child span ID", got)
+	}
+}
+
+func TestRelayProcessEventPublishErrorSpanStatus(t *testing.T) {
+	recorder := setupRelayTracing(t)
+	traceparent, _ := testParentSpanContext(t)
+
+	publishErr := errors.New("publisher is unavailable")
+	repo := &fakeRelayRepository{}
+	publisher := &fakePublisher{err: publishErr}
+	relay := newTestRelay(t, repo, publisher)
+
+	event := newDeliveryEvent(t, "email")
+	event.TraceParent = pointer(traceparent)
+	repo.events = []notification.OutboxEvent{event}
+
+	result, err := relay.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+	if result != (BatchResult{Claimed: 1, Published: 0, Failed: 1}) {
+		t.Errorf("RunOnce() result = %+v, want claimed/failed 1", result)
+	}
+	if len(repo.failed) != 1 {
+		t.Errorf("MarkFailed() calls = %d, want 1", len(repo.failed))
+	}
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("recorded spans = %d, want 1", len(spans))
+	}
+	span := spans[0]
+	if span.Name() != outboxPublishSpanName {
+		t.Errorf("span name = %q, want %q", span.Name(), outboxPublishSpanName)
+	}
+	status := span.Status()
+	if status.Code != codes.Error {
+		t.Errorf("span status = %v, want %v", status.Code, codes.Error)
+	}
+	if status.Description != publishErr.Error() {
+		t.Errorf("span status description = %q, want %q", status.Description, publishErr.Error())
+	}
+}
+
+func TestRelayProcessEventRouteErrorSpanStatus(t *testing.T) {
+	recorder := setupRelayTracing(t)
+	traceparent, _ := testParentSpanContext(t)
+
+	repo := &fakeRelayRepository{}
+	relay := newTestRelay(t, repo, &fakePublisher{})
+
+	event := newDeliveryEvent(t, "email")
+	event.EventType = "unknown"
+	event.TraceParent = pointer(traceparent)
+	repo.events = []notification.OutboxEvent{event}
+
+	result, err := relay.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+	if result != (BatchResult{Claimed: 1, Published: 0, Failed: 1}) {
+		t.Errorf("RunOnce() result = %+v, want claimed/failed 1", result)
+	}
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("recorded spans = %d, want 1", len(spans))
+	}
+	span := spans[0]
+	if span.Name() != outboxPublishSpanName {
+		t.Errorf("span name = %q, want %q", span.Name(), outboxPublishSpanName)
+	}
+	status := span.Status()
+	if status.Code != codes.Error {
+		t.Errorf("span status = %v, want %v", status.Code, codes.Error)
+	}
+	if status.Description == "" {
+		t.Error("span status description is empty, want route error")
+	}
+	for _, attr := range span.Attributes() {
+		if attr.Key == "messaging.destination.name" {
+			t.Errorf("route error span has attribute %q", attr.Key)
+		}
+	}
+}
+
 func TestRelayRunOnceMarksFailedWithBackoff(t *testing.T) {
 	repo := &fakeRelayRepository{}
 	publisher := &fakePublisher{err: errors.New(strings.Repeat("x", 600))}
@@ -674,6 +922,61 @@ func TestMetricsHelpers(t *testing.T) {
 	if got := counterValue(t, errorCounter) - errorBefore; got != 1 {
 		t.Errorf("outbox_published_total{result=error} delta = %v, want 1", got)
 	}
+}
+
+func setupRelayTracing(t *testing.T) *tracetest.SpanRecorder {
+	t.Helper()
+
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSpanProcessor(recorder),
+	)
+
+	previousProvider := otel.GetTracerProvider()
+	previousPropagator := otel.GetTextMapPropagator()
+	otel.SetTracerProvider(provider)
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{},
+		propagation.Baggage{},
+	))
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousProvider)
+		otel.SetTextMapPropagator(previousPropagator)
+		if err := provider.Shutdown(context.Background()); err != nil {
+			t.Errorf("Shutdown() error = %v", err)
+		}
+	})
+
+	return recorder
+}
+
+func testParentSpanContext(t *testing.T) (string, trace.SpanContext) {
+	t.Helper()
+
+	traceID, err := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
+	if err != nil {
+		t.Fatalf("TraceIDFromHex() error = %v", err)
+	}
+	spanID, err := trace.SpanIDFromHex("00f067aa0ba902b7")
+	if err != nil {
+		t.Fatalf("SpanIDFromHex() error = %v", err)
+	}
+
+	parent := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    traceID,
+		SpanID:     spanID,
+		TraceFlags: trace.FlagsSampled,
+	})
+	ctx := trace.ContextWithSpanContext(context.Background(), parent)
+	carrier := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(ctx, carrier)
+	traceparent := carrier[broker.HeaderTraceparent]
+	if traceparent == "" {
+		t.Fatal("injected traceparent is empty")
+	}
+
+	return traceparent, parent
 }
 
 func newTestRelay(t *testing.T, repo Repository, publisher Publisher) *Relay {

@@ -55,6 +55,25 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	tracing, err := observability.InitTracing(ctx, observability.TracingConfig{
+		ServiceName:    "notifyhub-api",
+		ServiceVersion: version.Version,
+		Environment:    cfg.AppEnv,
+		Endpoint:       cfg.OTELExporterEndpoint,
+		SampleRatio:    cfg.OTELSampleRatio,
+		Logger:         logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init tracing: %w", err)
+	}
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if shutdownErr := tracing.Shutdown(shutdownCtx); shutdownErr != nil {
+			logger.Error("shutdown tracing", "error", shutdownErr)
+		}
+	}()
+
 	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return fmt.Errorf("create database pool: %w", err)

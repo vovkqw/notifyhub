@@ -16,9 +16,18 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/rabbitmq/amqp091-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/vovkqw/notifyhub/internal/broker"
 	"github.com/vovkqw/notifyhub/internal/notification"
+	"github.com/vovkqw/notifyhub/internal/observability"
 	"github.com/vovkqw/notifyhub/internal/provider/email"
 	"github.com/vovkqw/notifyhub/internal/provider/webhook"
 	"github.com/vovkqw/notifyhub/internal/secretbox"
@@ -1414,5 +1423,174 @@ func TestNewServiceConfig(t *testing.T) {
 				t.Fatal("NewService error = nil, want error")
 			}
 		})
+	}
+}
+
+func installWorkerTraceRecorder(t *testing.T) *tracetest.SpanRecorder {
+	t.Helper()
+
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previousProvider := otel.GetTracerProvider()
+	previousPropagator := otel.GetTextMapPropagator()
+	otel.SetTracerProvider(provider)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousProvider)
+		otel.SetTextMapPropagator(previousPropagator)
+		if err := provider.Shutdown(context.Background()); err != nil {
+			t.Errorf("shutdown tracer provider: %v", err)
+		}
+	})
+
+	return recorder
+}
+
+func testWorkerSpanAttributes(span sdktrace.ReadOnlySpan) map[attribute.Key]attribute.Value {
+	attrs := make(map[attribute.Key]attribute.Value, len(span.Attributes()))
+	for _, attr := range span.Attributes() {
+		attrs[attr.Key] = attr.Value
+	}
+	return attrs
+}
+
+func TestHandleSpanSuccess(t *testing.T) {
+	recorder := installWorkerTraceRecorder(t)
+
+	repo := newFakeRepository()
+	current := emailNotification()
+	repo.notifications[current.ID] = current
+	repo.templates["welcome"] = notification.Template{
+		Slug:    "welcome",
+		Subject: "Hello {{.name}}",
+		Body:    "Hi {{.name}}",
+	}
+
+	sender := &fakeEmailSender{result: email.Result{ProviderStatus: 250}}
+	service := newTestService(t, repo, sender, nil, &fakePublisher{}, Config{})
+
+	const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	message := testMessage(notification.ChannelEmail, 3)
+	outcome, err := service.Handle(context.Background(), testDelivery(t, message, traceparent))
+	if err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if outcome != broker.Ack {
+		t.Fatalf("Handle outcome = %v, want Ack", outcome)
+	}
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("ended spans = %d, want 1", len(spans))
+	}
+	span := spans[0]
+	if span.Name() != "worker.deliver" {
+		t.Errorf("span name = %q, want worker.deliver", span.Name())
+	}
+	if span.SpanKind() != trace.SpanKindConsumer {
+		t.Errorf("span kind = %v, want consumer", span.SpanKind())
+	}
+
+	wantParent := trace.SpanContextFromContext(
+		observability.ContextFromTraceparent(context.Background(), traceparent),
+	)
+	if span.Parent().TraceID() != wantParent.TraceID() {
+		t.Errorf("parent trace ID = %s, want %s", span.Parent().TraceID(), wantParent.TraceID())
+	}
+	if span.Parent().SpanID() != wantParent.SpanID() {
+		t.Errorf("parent span ID = %s, want %s", span.Parent().SpanID(), wantParent.SpanID())
+	}
+
+	attrs := testWorkerSpanAttributes(span)
+	expected := map[attribute.Key]string{
+		"messaging.system":           "rabbitmq",
+		"messaging.operation":        "process",
+		"messaging.destination.name": broker.DeliveryQueue(message.Channel),
+		"messaging.message.id":       message.MessageID.String(),
+		"notification.id":            message.NotificationID.String(),
+		"delivery.channel":           string(message.Channel),
+	}
+	for key, want := range expected {
+		if got := attrs[key].AsString(); got != want {
+			t.Errorf("%s = %q, want %q", key, got, want)
+		}
+	}
+	if got := attrs["delivery.attempt"].AsInt64(); got != int64(message.Attempt) {
+		t.Errorf("delivery.attempt = %d, want %d", got, message.Attempt)
+	}
+	if span.Status().Code == codes.Error {
+		t.Errorf("span status = %v, want non-error", span.Status())
+	}
+}
+
+func TestHandleRetryTraceparentChildOfWorkerSpan(t *testing.T) {
+	recorder := installWorkerTraceRecorder(t)
+
+	repo := newFakeRepository()
+	current := emailNotification()
+	repo.notifications[current.ID] = current
+	repo.templates["welcome"] = notification.Template{
+		Slug:    "welcome",
+		Subject: "Hello {{.name}}",
+		Body:    "Hi {{.name}}",
+	}
+
+	sendErr := &email.SendError{Class: email.ClassTransient, Code: 451, Err: errors.New("try later")}
+	sender := &fakeEmailSender{
+		result: email.Result{ProviderStatus: 451},
+		err:    sendErr,
+	}
+	publisher := &fakePublisher{}
+	service := newTestService(t, repo, sender, nil, publisher, Config{})
+
+	const traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	message := testMessage(notification.ChannelEmail, 3)
+	if _, err := service.Handle(
+		context.Background(),
+		testDelivery(t, message, traceparent),
+	); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if publisher.calls != 1 {
+		t.Fatalf("publisher calls = %d, want 1", publisher.calls)
+	}
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("ended spans = %d, want 1", len(spans))
+	}
+	workerSpan := spans[0]
+	if workerSpan.Name() != "worker.deliver" {
+		t.Fatalf("span name = %q, want worker.deliver", workerSpan.Name())
+	}
+
+	publishedContext := observability.ContextFromTraceparent(context.Background(), publisher.last.traceparent)
+	publishedParent := trace.SpanContextFromContext(publishedContext)
+	if !publishedParent.IsValid() {
+		t.Fatalf("retry traceparent = %q, want valid context", publisher.last.traceparent)
+	}
+	if publishedParent.TraceID() != workerSpan.SpanContext().TraceID() {
+		t.Errorf("retry trace ID = %s, want %s",
+			publishedParent.TraceID(), workerSpan.SpanContext().TraceID())
+	}
+	if publishedParent.SpanID() != workerSpan.SpanContext().SpanID() {
+		t.Errorf("retry parent span ID = %s, want %s",
+			publishedParent.SpanID(), workerSpan.SpanContext().SpanID())
+	}
+	if publisher.last.traceparent == traceparent {
+		t.Error("retry traceparent was not replaced with worker span context")
+	}
+
+	// Без активного провайдера публикация сохраняет исходный traceparent.
+	otel.SetTracerProvider(noop.NewTracerProvider())
+	if _, err := service.Handle(
+		context.Background(),
+		testDelivery(t, message, traceparent),
+	); err != nil {
+		t.Fatalf("Handle without provider: %v", err)
+	}
+	if publisher.last.traceparent != traceparent {
+		t.Errorf("fallback traceparent = %q, want %q", publisher.last.traceparent, traceparent)
 	}
 }

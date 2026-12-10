@@ -15,9 +15,14 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rabbitmq/amqp091-go"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/vovkqw/notifyhub/internal/broker"
 	"github.com/vovkqw/notifyhub/internal/notification"
+	"github.com/vovkqw/notifyhub/internal/observability"
 	"github.com/vovkqw/notifyhub/internal/provider/email"
 	"github.com/vovkqw/notifyhub/internal/provider/webhook"
 	"github.com/vovkqw/notifyhub/internal/secretbox"
@@ -29,6 +34,7 @@ const (
 	maxErrorBytes          = 1024
 	emptyWebhookBody       = "{}"
 	redactedValue          = "[REDACTED]"
+	workerTracerName       = "github.com/vovkqw/notifyhub/internal/worker"
 )
 
 // EmailSender отправляет одно email-сообщение.
@@ -129,18 +135,29 @@ func NewService(
 // Handle обрабатывает одну доставку из очереди.
 // При ошибке вызывающий код не должен подтверждать доставку.
 func (s *Service) Handle(ctx context.Context, delivery amqp091.Delivery) (outcome broker.Outcome, err error) {
+	var span trace.Span
+
 	defer func() {
 		recovered := recover()
-		if recovered == nil {
-			return
+		if recovered != nil {
+			workerPanicTotal.Inc()
+			attrs := deliveryLogAttrs(delivery)
+			attrs = append(attrs, slog.String("panic_type", fmt.Sprintf("%T", recovered)))
+			s.logger.ErrorContext(ctx, "worker delivery panic recovered", attrs...)
+			outcome = broker.NackDrop
+			err = nil
 		}
 
-		workerPanicTotal.Inc()
-		attrs := deliveryLogAttrs(delivery)
-		attrs = append(attrs, slog.String("panic_type", fmt.Sprintf("%T", recovered)))
-		s.logger.ErrorContext(ctx, "worker delivery panic recovered", attrs...)
-		outcome = broker.NackDrop
-		err = nil
+		if span == nil {
+			return
+		}
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, truncateError(err.Error()))
+		} else if outcome == broker.NackDrop {
+			span.SetStatus(codes.Error, "poison delivery")
+		}
+		span.End()
 	}()
 
 	message, decodeErr := decodeDelivery(delivery.Body)
@@ -152,6 +169,22 @@ func (s *Service) Handle(ctx context.Context, delivery amqp091.Delivery) (outcom
 	}
 
 	traceparent := headerString(delivery.Headers, broker.HeaderTraceparent)
+	parent := observability.ContextFromTraceparent(ctx, traceparent)
+	ctx, span = otel.Tracer(workerTracerName).Start(
+		parent,
+		"worker.deliver",
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(
+			attribute.String("messaging.system", "rabbitmq"),
+			attribute.String("messaging.operation", "process"),
+			attribute.String("messaging.destination.name", broker.DeliveryQueue(message.Channel)),
+			attribute.String("messaging.message.id", message.MessageID.String()),
+			attribute.String("notification.id", message.NotificationID.String()),
+			attribute.String("delivery.channel", string(message.Channel)),
+			attribute.Int("delivery.attempt", message.Attempt),
+		),
+	)
+
 	acquired, lockErr := s.repo.WithNotificationLock(
 		ctx,
 		message.NotificationID,
@@ -572,12 +605,17 @@ func (s *Service) publishRetry(
 		lastError = truncateHeaderError(*attempt.Result.LastError)
 	}
 
+	publishTraceparent := observability.TraceparentFromContext(ctx)
+	if publishTraceparent == "" {
+		publishTraceparent = traceparent
+	}
+
 	if err := s.publisher.PublishMessage(
 		ctx,
 		broker.ExchangeRetry,
 		broker.RetryRoutingKey(message.Channel, attempt.RetryDelay),
 		retry,
-		traceparent,
+		publishTraceparent,
 		lastError,
 	); err != nil {
 		return fmt.Errorf(
@@ -618,12 +656,17 @@ func (s *Service) publishDLQ(
 		lastError = truncateHeaderError(*attempt.Result.LastError)
 	}
 
+	publishTraceparent := observability.TraceparentFromContext(ctx)
+	if publishTraceparent == "" {
+		publishTraceparent = traceparent
+	}
+
 	if err := s.publisher.PublishMessage(
 		ctx,
 		broker.ExchangeDLX,
 		string(message.Channel),
 		dlq,
-		traceparent,
+		publishTraceparent,
 		lastError,
 	); err != nil {
 		return fmt.Errorf(

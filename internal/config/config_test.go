@@ -45,6 +45,7 @@ func setEnv(t *testing.T, overrides map[string]string) {
 		"DELIVERY_TIMEOUT":            "",
 		"SHUTDOWN_TIMEOUT":            "",
 		"OTEL_EXPORTER_OTLP_ENDPOINT": "",
+		"OTEL_SAMPLE_RATIO":           "",
 		"LOG_LEVEL":                   "",
 		"LOG_ADD_SOURCE":              "",
 	}
@@ -83,6 +84,7 @@ func TestLoadValid(t *testing.T) {
 		"DELIVERY_TIMEOUT":            "3s",
 		"SHUTDOWN_TIMEOUT":            "20s",
 		"OTEL_EXPORTER_OTLP_ENDPOINT": "http://otel-collector:4317",
+		"OTEL_SAMPLE_RATIO":           "0.25",
 		"LOG_LEVEL":                   "debug",
 		"LOG_ADD_SOURCE":              "true",
 	})
@@ -168,6 +170,9 @@ func TestLoadValid(t *testing.T) {
 	if cfg.OTELExporterEndpoint != "http://otel-collector:4317" {
 		t.Errorf("OTELExporterEndpoint = %q, want %q", cfg.OTELExporterEndpoint, "http://otel-collector:4317")
 	}
+	if cfg.OTELSampleRatio != 0.25 {
+		t.Errorf("OTELSampleRatio = %v, want 0.25", cfg.OTELSampleRatio)
+	}
 	if cfg.LogLevel != "debug" {
 		t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, "debug")
 	}
@@ -239,11 +244,114 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.OTELExporterEndpoint != "" {
 		t.Errorf("OTELExporterEndpoint = %q, want empty", cfg.OTELExporterEndpoint)
 	}
+	if cfg.OTELSampleRatio != 0.1 {
+		t.Errorf("OTELSampleRatio = %v, want 0.1", cfg.OTELSampleRatio)
+	}
 	if cfg.LogLevel != "info" {
 		t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, "info")
 	}
 	if cfg.LogAddSource {
 		t.Error("LogAddSource = true, want false")
+	}
+}
+
+func TestLoadOTELSampleRatio(t *testing.T) {
+	tests := []struct {
+		name   string
+		appEnv string
+		value  string
+		want   float64
+	}{
+		{
+			name:   "dev default",
+			appEnv: "dev",
+			value:  "",
+			want:   1,
+		},
+		{
+			name:   "prod default",
+			appEnv: "prod",
+			value:  "",
+			want:   0.1,
+		},
+		{
+			name:   "staging default",
+			appEnv: "staging",
+			value:  "",
+			want:   0.1,
+		},
+		{
+			name:   "custom",
+			appEnv: "staging",
+			value:  "0.25",
+			want:   0.25,
+		},
+		{
+			name:   "zero",
+			appEnv: "staging",
+			value:  "0",
+			want:   0,
+		},
+		{
+			name:   "one",
+			appEnv: "staging",
+			value:  "1",
+			want:   1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setEnv(t, map[string]string{
+				"APP_ENV":           tt.appEnv,
+				"OTEL_SAMPLE_RATIO": tt.value,
+				"SMTP_TLS":          "tls",
+			})
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.OTELSampleRatio != tt.want {
+				t.Errorf("OTELSampleRatio = %v, want %v", cfg.OTELSampleRatio, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadInvalidOTELSampleRatio(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{
+			name:  "negative",
+			value: "-0.1",
+		},
+		{
+			name:  "above one",
+			value: "1.1",
+		},
+		{
+			name:  "malformed",
+			value: "half",
+		},
+		{
+			name:  "NaN",
+			value: "NaN",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setEnv(t, map[string]string{"OTEL_SAMPLE_RATIO": tt.value})
+			_, err := Load()
+			if err == nil {
+				t.Fatal("Load() error = nil, want error")
+			}
+			if !strings.Contains(err.Error(), "OTEL_SAMPLE_RATIO") {
+				t.Errorf("Load() error = %q, want it to name OTEL_SAMPLE_RATIO", err)
+			}
+		})
 	}
 }
 

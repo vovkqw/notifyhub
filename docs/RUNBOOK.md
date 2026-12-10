@@ -2,7 +2,7 @@
 
 Практическое руководство для локального стенда. Команды выполняются из корня репозитория. `make up` поднимает полный compose-стек: PostgreSQL, RabbitMQ, MailHog, Jaeger, one-shot `migrate`, `api`, `outbox` и `worker`, и ждёт готовности сервисов. Локальный запуск через `go run ./cmd/...` остаётся альтернативой для разработки. CLI `cmd/replay` запускается по требованию и не является постоянно работающим сервисом.
 
-Порты: PostgreSQL `localhost:5433` (база и пользователь `notifyhub`), RabbitMQ AMQP `5672`, Management UI `15672`, Prometheus `15692`, API `8081`, метрики API `9191`, метрики outbox `9192`, метрики worker `9193`.
+Порты: PostgreSQL `localhost:5433` (база и пользователь `notifyhub`), RabbitMQ AMQP `5672`, Management UI `15672`, Prometheus `15692`, API `8081`, метрики API `9191`, метрики outbox `9192`, метрики worker `9193`, Jaeger UI `16686`, OTLP gRPC `4317`.
 
 Перед командами, которым нужны переменные:
 
@@ -547,3 +547,79 @@ docker compose --env-file .env -f deploy/docker-compose.yml start worker
 - [ ] Outbox завершил текущую пачку, строки не потеряны.
 - [ ] API завершился без обрыва in-flight запросов.
 - [ ] Для полной очистки использован `make down-v`, для сохранения данных - `make down`.
+
+## 9. Трассировка
+
+`api`, `outbox` и `worker` инициализируют OTel SDK в `internal/observability/tracing.go` и отправляют спаны по OTLP gRPC в Jaeger. `OTEL_EXPORTER_OTLP_ENDPOINT` принимает `host:port` или `http(s)://` URL; пустое значение отключает экспортёр, но W3C propagator и sampling остаются. В compose endpoint равен `jaeger:4317`, в локальном `.env` - `localhost:4317`. `OTEL_SAMPLE_RATIO` задаёт долю корневых trace от `0` до `1`: по умолчанию `1.0` при `APP_ENV=dev` и `0.1` иначе.
+
+### Проверить сервисы и UI
+
+```sh
+curl -s http://localhost:16686/api/services | jq -r '.data[]' | grep '^notifyhub-'
+docker compose --env-file .env -f deploy/docker-compose.yml ps jaeger api outbox worker
+curl -s -o /dev/null -w 'jaeger_ui=%{http_code}\n' http://localhost:16686/
+nc -z localhost 4317 && echo otlp=open
+```
+
+Ожидаются `notifyhub-api`, `notifyhub-outbox` и `notifyhub-worker` после первых запросов и публикаций. Сервис появляется в Jaeger только после экспорта хотя бы одного спана.
+
+### Сервис отсутствует в Jaeger
+
+1. Проверьте, что процесс жив и создаёт спаны: `/healthz` и `/metrics` на `9191`, `9192` и `9193`.
+2. Проверьте `OTEL_EXPORTER_OTLP_ENDPOINT` в окружении процесса. В compose он должен быть `jaeger:4317`, при локальном запуске - `localhost:4317`. Пустое значение отключает экспорт.
+3. Проверьте логи процесса. `OpenTelemetry error` означает ошибку экспортёра; `init tracing` - ошибку конфигурации.
+4. Проверьте Jaeger и OTLP-порт командами выше. Если Jaeger недоступен, приложение продолжает работать, но спаны теряются.
+
+### Trace не появляется
+
+- `OTEL_SAMPLE_RATIO=0` отключает сэмплирование корневых спанов. Для диагностики поставьте `1.0` и пересоздайте сервис.
+- При `ParentBased` решение родителя соблюдается: если клиент прислал несэмплированный `traceparent`, спаны этого trace не экспортируются.
+- Запрос должен создавать уведомление; `GET /healthz` и `/readyz` дают другие операции. Ищите `notification.create`; HTTP-спан от otelhttp называется `POST /` и содержит `url.path=/v1/notifications`.
+- Увеличьте окно поиска: параметр `lookback` в Jaeger API, по умолчанию UI показывает последний час.
+- Проверьте, что запрос дошёл до API: `X-Request-ID` и код `202`, затем строка в `notifications` и `outbox`.
+
+### Цепочка разорвана
+
+```sh
+docker exec notifyhub-postgres psql -U notifyhub -d notifyhub -c "
+SELECT id, event_type, trace_parent, published_at
+FROM outbox
+ORDER BY id DESC
+LIMIT 5;
+"
+```
+
+- `trace_parent` заполнен при создании уведомления и является исходным parent. Если он `NULL`, `outbox.publish` начнёт новый trace. Replay создаёт новое событие без `trace_parent`, поэтому после replay trace начинается с `outbox.publish`.
+- Relay создаёт `outbox.publish` от сохранённого parent и инжектирует в AMQP header `traceparent` уже контекст этого producer-спана. Header можно посмотреть в DLQ по команде из раздела 2, не выводя тело.
+- Worker извлекает `traceparent` из headers и создаёт `worker.deliver`. Если header отсутствует или повреждён, worker начнёт новый trace.
+- Retry и DLQ несут контекст текущего `worker.deliver`, при его отсутствии - исходный `traceparent`. TTL и dead-letter сохраняют headers, поэтому цепочка не рвётся на retry.
+- Провайдерские спаны `provider.email` и `provider.webhook` являются дочерними к `worker.deliver`; их отсутствие означает, что доставка не дошла до вызова провайдера.
+
+### Экспортёр недоступен
+
+- Приложение не падает: экспортёр создаётся лениво, батчи отправляются асинхронно. При недоступном Jaeger спаны теряются, в логах появляются `OpenTelemetry error`.
+- Healthcheck'и и `/readyz` не проверяют Jaeger. Не перезапускайте `api`, `outbox` и `worker` из-за недоступного коллектора.
+- Shutdown экспортёра ограничен 5 секундами; при остановке в логах возможен `shutdown tracing`, процесс завершается штатно.
+- После восстановления Jaeger новые спаны появляются автоматически. Потерянные за время простоя спаны не восстанавливаются.
+
+### Запросы к Jaeger API
+
+```sh
+curl -s http://localhost:16686/api/services | jq -r '.data[]' | grep '^notifyhub-'
+curl -s 'http://localhost:16686/api/traces?service=notifyhub-api&operation=notification.create&limit=5&lookback=1h' | jq '.data | length'
+curl -s 'http://localhost:16686/api/traces?service=notifyhub-api&operation=notification.create&limit=5&lookback=1h' | jq -r '.data[].traceID'
+curl -s 'http://localhost:16686/api/traces?service=notifyhub-api&operation=notification.create&limit=1&lookback=1h' | jq -r '.data[0].spans[] | [.operationName, .spanID, (.references[0].spanID // "-")] | @tsv'
+```
+
+Второй запрос возвращает число найденных trace. Третий - их `traceID` для поиска в UI. Четвёртый печатает операции, `spanID` и parent `spanID`. HTTP-спан API в Jaeger называется `POST /`, а путь запроса виден в атрибуте `url.path=/v1/notifications`; в одном trace ожидаются `POST /`, gRPC spans, `notification.create`, `outbox.publish`, `worker.deliver` и `provider.email`/`provider.webhook`.
+
+### Чек-лист
+
+- [ ] `notifyhub-api`, `notifyhub-outbox` и `notifyhub-worker` видны в `/api/services`.
+- [ ] `notification.create` находится за последний час.
+- [ ] HTTP-спан называется `POST /`, `url.path=/v1/notifications`.
+- [ ] В trace есть `outbox.publish`, `worker.deliver` и провайдерский спан.
+- [ ] `trace_parent` в outbox заполнен для новых уведомлений.
+- [ ] `OTEL_SAMPLE_RATIO` не равен `0`, если нужен полный trace.
+- [ ] Логи не содержат `OpenTelemetry error` при работающем Jaeger.
+- [ ] После простоя Jaeger новые спаны появляются без рестарта приложений.

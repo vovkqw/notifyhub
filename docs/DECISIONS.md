@@ -1,6 +1,6 @@
 # NotifyHub - DECISIONS
 
-Десять решений, которые определяют v1. Формат: контекст, решение, альтернативы, последствия.
+Одиннадцать решений, которые определяют v1. Формат: контекст, решение, альтернативы, последствия.
 
 ## ADR-1. gRPC + grpc-gateway
 
@@ -101,3 +101,13 @@
 **Альтернативы.** Миграции в entrypoint приложений; compose только с инфраструктурой; запуск всех процессов локальными бинарниками.
 
 **Последствия.** Приложения зависят от успешного завершения `migrate`; повторный `make up` не применяет схему заново и пишет `no migrations to run`; перезапуск приложений из-за миграции не нужен. `make down` сохраняет volumes, `make down-v` удаляет данные. Локальный запуск через `go run ./cmd/...` остаётся поддерживаемым.
+
+## ADR-11. OpenTelemetry tracing
+
+**Контекст.** Нужен один trace от HTTP-запроса до провайдера через асинхронные outbox и RabbitMQ, без привязки к вендорскому агенту и без PII в телеметрии.
+
+**Решение.** `api`, `outbox` и `worker` инициализируют OTel SDK в `internal/observability/tracing.go`. Resource содержит `service.name` (`notifyhub-api`, `notifyhub-outbox`, `notifyhub-worker`), `service.version` и `deployment.environment`. Экспорт - OTLP gRPC в Jaeger (`OTEL_EXPORTER_OTLP_ENDPOINT`), в compose `jaeger:4317`, локально `localhost:4317`; пустой endpoint отключает экспортёр, но оставляет W3C-пропагатор и sampling. `traceparent` сохраняется в `outbox.trace_parent` как исходный parent, relay создаёт `outbox.publish` и инжектирует его контекст в AMQP header `traceparent` через AMQP carrier, worker извлекает header и создаёт `worker.deliver`. Retry и DLQ переносят контекст текущего worker-спана с fallback на исходный. Спаны провайдеров - `provider.email` и `provider.webhook` с безопасными атрибутами и очищенными ошибками. Сэмплирование - `ParentBased(TraceIDRatioBased)`, `OTEL_SAMPLE_RATIO` от `0` до `1`, по умолчанию `1.0` в dev и `0.1` иначе. Экспортёр работает асинхронно, shutdown ограничен 5 секундами.
+
+**Альтернативы.** Только логи и метрики без trace; вендорский SDK или агент; не сохранять `traceparent` в outbox и начинать новый trace в worker.
+
+**Последствия.** Один trace связывает синхронный API, outbox, RabbitMQ и worker; propagation не меняет тело сообщения и семантику доставки, at-least-once сохраняется. Дубли и retry могут давать несколько worker-спанов в одном trace, replay начинает новый trace. Недоступность Jaeger не влияет на доставку: спаны теряются, приложение продолжает работу. Сэмплирование оставляет часть запросов без trace, метрики и логи при этом сохраняются. Прикладные атрибуты ограничены безопасными метаданными; email, payload, тело, секреты и подписи не добавляются. Стандартный HTTP-спан otelhttp может содержать `url.path`, `user_agent.original` и сетевые адреса.

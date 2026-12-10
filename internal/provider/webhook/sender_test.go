@@ -11,6 +11,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +20,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	webhookguard "github.com/vovkqw/notifyhub/internal/webhook"
 )
@@ -819,4 +827,230 @@ func TestNewSenderConfig(t *testing.T) {
 	if _, err := NewSender(Config{Timeout: -time.Second}); err == nil {
 		t.Fatal("NewSender() with negative timeout error = nil")
 	}
+}
+
+func installWebhookSpanRecorder(t *testing.T) *tracetest.SpanRecorder {
+	t.Helper()
+
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		if err := provider.Shutdown(context.Background()); err != nil {
+			t.Errorf("shutdown tracer provider: %v", err)
+		}
+	})
+
+	return recorder
+}
+
+func onlyWebhookSpan(t *testing.T, recorder *tracetest.SpanRecorder) sdktrace.ReadOnlySpan {
+	t.Helper()
+
+	spans := recorder.Ended()
+	if len(spans) != 1 {
+		t.Fatalf("ended spans = %d, want 1", len(spans))
+	}
+	return spans[0]
+}
+
+func webhookSpanAttributesByKey(span sdktrace.ReadOnlySpan) map[attribute.Key]attribute.Value {
+	attrs := make(map[attribute.Key]attribute.Value, len(span.Attributes()))
+	for _, attr := range span.Attributes() {
+		attrs[attr.Key] = attr.Value
+	}
+	return attrs
+}
+
+func assertWebhookSpanTextSafe(t *testing.T, span sdktrace.ReadOnlySpan, values ...string) {
+	t.Helper()
+
+	var texts []string
+	for _, attr := range span.Attributes() {
+		texts = append(texts, string(attr.Key), attr.Value.String())
+	}
+	for _, event := range span.Events() {
+		texts = append(texts, event.Name)
+		for _, attr := range event.Attributes {
+			texts = append(texts, string(attr.Key), attr.Value.String())
+		}
+	}
+
+	text := strings.Join(texts, "\n")
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		if strings.Contains(text, value) {
+			t.Errorf("span contains sensitive value %q: %s", value, text)
+		}
+	}
+}
+
+func testSpanPort(t *testing.T, target string) int64 {
+	t.Helper()
+
+	parsed, err := url.Parse(target)
+	if err != nil {
+		t.Fatalf("parse URL: %v", err)
+	}
+	port, err := strconv.Atoi(parsed.Port())
+	if err != nil {
+		t.Fatalf("parse URL port: %v", err)
+	}
+	return int64(port)
+}
+
+func TestSendSpanSuccess(t *testing.T) {
+	const (
+		pathMarker  = "/span-path-marker"
+		queryMarker = "secret-query-marker"
+	)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	recorder := installWebhookSpanRecorder(t)
+	sender := newTestSender(t, Config{Timeout: time.Second})
+	message := testMessage(server.URL + pathMarker + "?token=" + queryMarker)
+
+	result, err := sender.Send(context.Background(), message)
+	if err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+	if result.ProviderStatus != http.StatusOK {
+		t.Fatalf("ProviderStatus = %d, want %d", result.ProviderStatus, http.StatusOK)
+	}
+
+	span := onlyWebhookSpan(t, recorder)
+	if span.Name() != "provider.webhook" {
+		t.Errorf("span name = %q, want provider.webhook", span.Name())
+	}
+	if span.SpanKind() != trace.SpanKindClient {
+		t.Errorf("span kind = %v, want client", span.SpanKind())
+	}
+	if span.Status().Code == codes.Error {
+		t.Errorf("span status = %v, want non-error", span.Status())
+	}
+
+	attrs := webhookSpanAttributesByKey(span)
+	if got := attrs["server.address"].AsString(); got != "127.0.0.1" {
+		t.Errorf("server.address = %q, want 127.0.0.1", got)
+	}
+	if got := attrs["server.port"].AsInt64(); got != testSpanPort(t, server.URL) {
+		t.Errorf("server.port = %d, want %d", got, testSpanPort(t, server.URL))
+	}
+	if got := attrs["http.request.method"].AsString(); got != http.MethodPost {
+		t.Errorf("http.request.method = %q, want POST", got)
+	}
+	if got := attrs["http.response.status_code"].AsInt64(); got != http.StatusOK {
+		t.Errorf("http.response.status_code = %d, want %d", got, http.StatusOK)
+	}
+	assertWebhookSpanTextSafe(t, span, pathMarker, queryMarker, string(message.Secret), "body-marker-7f3c")
+}
+
+func TestSendSpanHTTPError(t *testing.T) {
+	const (
+		pathMarker = "/span-error-path"
+		bodyMarker = "upstream-body-marker"
+	)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, bodyMarker)
+	}))
+	defer server.Close()
+
+	recorder := installWebhookSpanRecorder(t)
+	sender := newTestSender(t, Config{Timeout: time.Second})
+	message := testMessage(server.URL + pathMarker)
+
+	result, err := sender.Send(context.Background(), message)
+	if err == nil {
+		t.Fatal("Send() error = nil, want error")
+	}
+	if result.ProviderStatus != http.StatusInternalServerError {
+		t.Fatalf("ProviderStatus = %d, want %d", result.ProviderStatus, http.StatusInternalServerError)
+	}
+
+	span := onlyWebhookSpan(t, recorder)
+	if span.Name() != "provider.webhook" {
+		t.Errorf("span name = %q, want provider.webhook", span.Name())
+	}
+	if span.Status().Code != codes.Error {
+		t.Errorf("span status = %v, want error", span.Status())
+	}
+	if !strings.Contains(span.Status().Description, "transient") {
+		t.Errorf("span status description = %q, want class", span.Status().Description)
+	}
+	if !strings.Contains(span.Status().Description, "500") {
+		t.Errorf("span status description = %q, want status", span.Status().Description)
+	}
+	if len(span.Events()) == 0 {
+		t.Error("span has no recorded error event")
+	}
+
+	attrs := webhookSpanAttributesByKey(span)
+	if got := attrs["http.response.status_code"].AsInt64(); got != http.StatusInternalServerError {
+		t.Errorf("http.response.status_code = %d, want 500", got)
+	}
+	assertWebhookSpanTextSafe(t, span, pathMarker, bodyMarker, string(message.Secret), "body-marker-7f3c")
+}
+
+func TestSendSpanSafeValidationErrors(t *testing.T) {
+	const (
+		pathMarker  = "/validation-path-marker"
+		queryMarker = "validation-query-marker"
+	)
+
+	t.Run("blocked", func(t *testing.T) {
+		recorder := installWebhookSpanRecorder(t)
+		sender, err := NewSender(Config{Timeout: time.Second})
+		if err != nil {
+			t.Fatalf("NewSender() error = %v", err)
+		}
+		message := testMessage("http://127.0.0.1" + pathMarker + "?token=" + queryMarker)
+
+		if _, err := sender.Send(context.Background(), message); err == nil {
+			t.Fatal("Send() error = nil, want blocked address error")
+		}
+
+		span := onlyWebhookSpan(t, recorder)
+		if span.Status().Code != codes.Error {
+			t.Errorf("span status = %v, want error", span.Status())
+		}
+		if !strings.Contains(span.Status().Description, "permanent") {
+			t.Errorf("span status description = %q, want class", span.Status().Description)
+		}
+		attrs := webhookSpanAttributesByKey(span)
+		if _, ok := attrs["http.response.status_code"]; ok {
+			t.Error("blocked span has response status attribute")
+		}
+		assertWebhookSpanTextSafe(t, span, pathMarker, queryMarker, string(message.Secret), "body-marker-7f3c")
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		recorder := installWebhookSpanRecorder(t)
+		sender := newTestSender(t, Config{Timeout: time.Second})
+		message := testMessage("ftp://example.com" + pathMarker + "?token=" + queryMarker)
+
+		if _, err := sender.Send(context.Background(), message); err == nil {
+			t.Fatal("Send() error = nil, want invalid message error")
+		}
+
+		span := onlyWebhookSpan(t, recorder)
+		if span.Status().Code != codes.Error {
+			t.Errorf("span status = %v, want error", span.Status())
+		}
+		attrs := webhookSpanAttributesByKey(span)
+		if _, ok := attrs["http.response.status_code"]; ok {
+			t.Error("invalid span has response status attribute")
+		}
+		assertWebhookSpanTextSafe(t, span, pathMarker, queryMarker, string(message.Secret), "body-marker-7f3c")
+	})
 }

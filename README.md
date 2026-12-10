@@ -91,7 +91,7 @@ METRICS_ADDR=:9193 go run ./cmd/worker
 
 ### Docker-образы
 
-Корневой `Dockerfile` содержит targets `api`, `outbox`, `worker`, `migrate` и `replay`. Runtime-стадии - distroless static nonroot (UID 65532), без shell. Бинарники статические (`CGO_ENABLED=0`), собраны с `-s -w`; в образы `api`, `outbox`, `worker` и `replay` скопированы CA-сертификаты. Linux-бинарники занимают около 9.5-26 MB.
+Корневой `Dockerfile` содержит targets `api`, `outbox`, `worker`, `migrate` и `replay`. Runtime-стадии - distroless static nonroot (UID 65532), без shell. Бинарники статические (`CGO_ENABLED=0`), собраны с `-s -w`; в образы `api`, `outbox`, `worker` и `replay` скопированы CA-сертификаты. Linux-бинарники занимают около 9.5-29 MB.
 
 `.dockerignore` исключает `.env` и другие секреты, `bin`, `docs`, `deploy`, `bench`, `scripts` и `README.md`.
 
@@ -118,6 +118,23 @@ Healthcheck'и используют бинарные флаги: `/api -healthch
 - Worker по `SIGTERM` отменяет consumers, ждёт завершения, закрывает каналы; unacked доставки возвращаются в очередь. Ack после отменённого контекста не выполняется.
 - Outbox по `SIGTERM` завершает текущую пачку, закрывает publisher и останавливает janitor. Строки outbox не теряются.
 - Метрика `broker_reconnects_total` считает успешные переподключения.
+
+## Трассировка
+
+`api`, `outbox` и `worker` инициализируют OpenTelemetry SDK в `internal/observability/tracing.go` и экспортируют спаны по OTLP gRPC в Jaeger. Resource содержит `service.name` (`notifyhub-api`, `notifyhub-outbox`, `notifyhub-worker`), `service.version` и `deployment.environment`. Jaeger UI - `http://localhost:16686`, OTLP gRPC - `localhost:4317`.
+
+`OTEL_EXPORTER_OTLP_ENDPOINT` принимает `host:port` или `http(s)://` URL. Пустое значение отключает экспортёр, но propagator и sampling продолжают работать. В compose endpoint переопределён на `jaeger:4317`, локальный `.env` использует `localhost:4317`. `OTEL_SAMPLE_RATIO` принимает значение от `0` до `1`: по умолчанию `1.0` при `APP_ENV=dev` и `0.1` иначе; используется `ParentBased(TraceIDRatioBased)`, решение принимается на корневом спане, родительское решение соблюдается.
+
+Один trace проходит путь: HTTP-спан `POST /` (`url.path=/v1/notifications`) -> gRPC client -> gRPC server -> `notification.create` -> `trace_parent` в outbox -> `outbox.publish` -> AMQP `traceparent` -> `worker.deliver` -> `provider.email` или `provider.webhook`. `traceparent` сохраняется в outbox и передаётся в AMQP headers через AMQP carrier; retry и DLQ используют контекст текущего worker-спана с fallback на исходный.
+
+Прикладные атрибуты спанов - только безопасные метаданные: `notification.channel`, `notification.id`, `delivery.channel`, `delivery.attempt`, `delivery.message_id`, `messaging.system`, `messaging.destination.name`, `messaging.destination.routing_key`, `outbox.id`, `outbox.event_type`, `smtp.status_code`, `http.response.status_code`, `server.address`, `server.port`. Прикладные спаны не добавляют email, payload, тело, секреты и подписи; `provider.webhook` не содержит path и query URL, а `provider.email` - адрес, тему и тело письма. HTTP-спан `POST /` от otelhttp может содержать стандартные атрибуты запроса, включая `url.path` (для создания уведомления - `/v1/notifications`), `user_agent.original` и сетевые адреса. Ошибки провайдеров дают статус Error с очищенным сообщением только из класса и статуса. `notification.create`, `outbox.publish` и `worker.deliver` при ошибке также получают статус Error; для poison-доставки worker пишет `poison delivery`.
+
+Экспортёр создаётся лениво и работает асинхронно: недоступность Jaeger не роняет приложение, спаны теряются, ошибки пишутся в лог. Shutdown экспортёра ограничен 5 секундами.
+
+```sh
+curl -s http://localhost:16686/api/services | jq -r '.data[]' | grep '^notifyhub-'
+curl -s 'http://localhost:16686/api/traces?service=notifyhub-api&operation=notification.create&limit=5&lookback=1h' | jq '.data | length'
+```
 
 ## Порты
 

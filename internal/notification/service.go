@@ -16,8 +16,11 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
+	"github.com/vovkqw/notifyhub/internal/observability"
 	"github.com/vovkqw/notifyhub/internal/store"
 )
 
@@ -34,6 +37,9 @@ const (
 
 // defaultIdempotencyTTL - срок жизни ключа идемпотентности по умолчанию.
 const defaultIdempotencyTTL = 24 * time.Hour
+
+// tracerName - имя инструментария сервиса уведомлений.
+const tracerName = "github.com/vovkqw/notifyhub/internal/notification"
 
 // CreateInput - проверенный входной объект домена для создания уведомления.
 type CreateInput struct {
@@ -84,20 +90,37 @@ func NewService(s *store.Store, opts ...Option) *Service {
 // его idempotency key и первое outbox-событие delivery.
 // Повтор ключа с тем же запросом возвращает исходное уведомление; тот же ключ
 // с другим запросом даёт ErrIdempotencyConflict.
-func (s *Service) Create(ctx context.Context, in CreateInput) (Notification, error) {
+func (s *Service) Create(ctx context.Context, in CreateInput) (result Notification, err error) {
+	ctx, span := otel.Tracer(tracerName).Start(
+		ctx,
+		"notification.create",
+		trace.WithSpanKind(trace.SpanKindInternal),
+	)
+	defer func() {
+		if result.ID != uuid.Nil {
+			span.SetAttributes(attribute.String("notification.id", result.ID.String()))
+		}
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+
 	now := s.now().UTC()
 
 	plan, err := buildCreatePlan(in, now)
 	if err != nil {
 		return Notification{}, err
 	}
+	span.SetAttributes(attribute.String("notification.channel", string(plan.channel)))
 	if err := s.validateTarget(ctx, plan); err != nil {
 		return Notification{}, err
 	}
 
 	messageID := uuid.New()
 	expiresAt := now.Add(s.idempotencyTTL)
-	traceParent := traceParentFromContext(ctx)
+	traceParent := observability.TraceparentFromContext(ctx)
 
 	var created store.Notification
 	err = s.store.WithTx(ctx, func(q *store.Queries) error {
@@ -538,13 +561,6 @@ type deliveryPayload struct {
 	NotificationID uuid.UUID `json:"notification_id"`
 	Channel        Channel   `json:"channel"`
 	Attempt        int       `json:"attempt"`
-}
-
-func traceParentFromContext(ctx context.Context) string {
-	carrier := propagation.MapCarrier{}
-	otel.GetTextMapPropagator().Inject(ctx, carrier)
-
-	return carrier["traceparent"]
 }
 
 func isUniqueViolation(err error) bool {

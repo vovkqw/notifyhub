@@ -1,5 +1,4 @@
-// Package observability даёт структурированное логирование; здесь же появятся
-// трассировка и метрики.
+// Package observability собирает структурированное логирование и OpenTelemetry tracing.
 package observability
 
 import (
