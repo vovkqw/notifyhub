@@ -109,7 +109,7 @@ func TestMailHogSendAndVerify(t *testing.T) {
 	message := email.EmailMessage{
 		To:        recipient,
 		Subject:   subject,
-		TextBody:  bodyMarker + "\nsecond line of the stage 14 body",
+		TextBody:  bodyMarker + "\nsecond line of the message body",
 		MessageID: messageID,
 	}
 
