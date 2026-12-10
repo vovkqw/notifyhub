@@ -95,7 +95,7 @@
       },
       "gridPos": {
         "h": 5,
-        "w": 4,
+        "w": 5,
         "x": 4,
         "y": 0
       },
@@ -127,7 +127,7 @@
           "refId": "A"
         }
       ],
-      "title": "Delivery Success RPS",
+      "title": "Delivered RPS",
       "type": "stat"
     },
     {
@@ -164,8 +164,8 @@
       },
       "gridPos": {
         "h": 5,
-        "w": 5,
-        "x": 8,
+        "w": 4,
+        "x": 9,
         "y": 0
       },
       "id": 3,
@@ -196,7 +196,7 @@
           "refId": "A"
         }
       ],
-      "title": "Delivery Error Rate",
+      "title": "Error Rate",
       "type": "stat"
     },
     {
@@ -261,7 +261,7 @@
           "refId": "A"
         }
       ],
-      "title": "DLQ Messages",
+      "title": "DLQ",
       "type": "stat"
     },
     {
@@ -391,7 +391,7 @@
           "refId": "A"
         }
       ],
-      "title": "In Flight",
+      "title": "Active",
       "type": "stat"
     },
     {
@@ -878,7 +878,7 @@
       },
       "gridPos": {
         "h": 8,
-        "w": 3,
+        "w": 4,
         "x": 12,
         "y": 21
       },
@@ -910,7 +910,7 @@
           "refId": "A"
         }
       ],
-      "title": "Outbox Pending",
+      "title": "Pending",
       "type": "stat"
     },
     {
@@ -959,8 +959,8 @@
       },
       "gridPos": {
         "h": 8,
-        "w": 9,
-        "x": 15,
+        "w": 8,
+        "x": 16,
         "y": 21
       },
       "id": 13,
@@ -989,7 +989,7 @@
           "refId": "A"
         }
       ],
-      "title": "API HTTP RPS by Status",
+      "title": "API RPS by Status",
       "type": "timeseries"
     }
   ],
