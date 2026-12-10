@@ -21,6 +21,7 @@ type config struct {
 	secret string
 	status int
 	delay  time.Duration
+	dedup  bool
 }
 
 func main() {
@@ -39,7 +40,7 @@ func run() error {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
 	mux := http.NewServeMux()
-	mux.Handle("/", newHandler([]byte(cfg.secret), cfg.status, cfg.delay, logger))
+	mux.Handle("/", newHandler([]byte(cfg.secret), cfg.status, cfg.delay, cfg.dedup, logger))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
@@ -68,6 +69,7 @@ func run() error {
 		"port", cfg.port,
 		"status", cfg.status,
 		"delay", cfg.delay.String(),
+		"dedup", cfg.dedup,
 	)
 
 	select {
@@ -93,6 +95,7 @@ func loadConfig() (config, error) {
 	cfg := config{
 		port:   "8088",
 		status: http.StatusOK,
+		dedup:  true,
 	}
 
 	if port := os.Getenv("PORT"); port != "" {
@@ -124,6 +127,14 @@ func loadConfig() (config, error) {
 			return config{}, fmt.Errorf("delay must be non-negative, got %s", delay)
 		}
 		cfg.delay = delay
+	}
+
+	if raw := os.Getenv("DEDUP"); raw != "" {
+		dedup, err := strconv.ParseBool(raw)
+		if err != nil {
+			return config{}, fmt.Errorf("parse dedup: %w", err)
+		}
+		cfg.dedup = dedup
 	}
 
 	return cfg, nil

@@ -34,13 +34,14 @@ type receiverHandler struct {
 	logger *slog.Logger
 	now    func() time.Time
 
+	dedupDisabled   bool
 	dedupTTL        time.Duration
 	dedupMaxEntries int
 	dedupMu         sync.Mutex
 	dedup           map[string]deliveryRecord
 }
 
-func newHandler(secret []byte, status int, delay time.Duration, logger *slog.Logger) http.Handler {
+func newHandler(secret []byte, status int, delay time.Duration, dedup bool, logger *slog.Logger) http.Handler {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
@@ -50,6 +51,7 @@ func newHandler(secret []byte, status int, delay time.Duration, logger *slog.Log
 		delay:           delay,
 		logger:          logger,
 		now:             time.Now,
+		dedupDisabled:   !dedup,
 		dedupTTL:        defaultDedupTTL,
 		dedupMaxEntries: defaultDedupMaxEntries,
 		dedup:           make(map[string]deliveryRecord),
@@ -166,7 +168,7 @@ func (h *receiverHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	deliveryID := strings.TrimSpace(r.Header.Get(webhook.HeaderDelivery))
-	if deliveryID != "" {
+	if !h.dedupDisabled && deliveryID != "" {
 		duplicate, originalStatus := h.rememberDelivery(deliveryID, h.now())
 		if duplicate {
 			// Пишем только метаданные, без секрета, подписи и тела.

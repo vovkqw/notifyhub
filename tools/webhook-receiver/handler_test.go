@@ -315,6 +315,30 @@ func TestHandlerDeduplicatesDelivery(t *testing.T) {
 	}
 }
 
+func TestHandlerDedupDisabled(t *testing.T) {
+	secret := []byte("dedup-disabled-secret")
+	now := fixedNow()
+	body := `{"event":"created"}`
+	timestamp := timestampFor(now)
+
+	h := testHandler(secret, http.StatusInternalServerError, 0, nil, now).(*receiverHandler)
+	h.dedupDisabled = true
+
+	first := serve(h, signedRequest(body, secret, timestamp))
+	if first.Code != http.StatusInternalServerError {
+		t.Fatalf("first status = %d, want %d", first.Code, http.StatusInternalServerError)
+	}
+
+	second := serve(h, signedRequest(body, secret, timestamp))
+	if second.Code != http.StatusInternalServerError {
+		t.Fatalf("second status = %d, want %d", second.Code, http.StatusInternalServerError)
+	}
+
+	if got := dedupLen(h); got != 0 {
+		t.Fatalf("dedup entries = %d, want 0", got)
+	}
+}
+
 func TestHandlerDedupTTLExpiry(t *testing.T) {
 	secret := []byte("dedup-ttl-secret")
 	body := `{"event":"created"}`

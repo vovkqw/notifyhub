@@ -46,6 +46,8 @@ Unit-тесты не требуют Docker: `make test` запускает `go t
 
 Интеграционные тесты помечены build-тегом `integration` и запускаются через `make test-integration`. Они сами поднимают PostgreSQL, RabbitMQ и MailHog в testcontainers, применяют миграции к чистой базе и не используют локальный compose. Контейнеры изолированы по пакетам, queue/notification имена уникальны внутри теста. Если в CI недоступен Ryuk, запускайте `TESTCONTAINERS_RYUK_DISABLED=true make test-integration`.
 
+`make e2e` запускает полный сценарий на чистом compose-стеке через `deploy/docker-compose.e2e.yml`: email в MailHog, webhook с HMAC, retry 500 → 200, DLQ → replay, cancel и idempotency. Скрипт начинает с `down -v`, использует polling вместо фиксированных пауз, при ошибке печатает логи контейнеров и удаляет стек. Успешный прогон оставляет стек запущенным для осмотра.
+
 `make coverage` запускает unit-тесты с race detector, пишет `coverage.out` и проверяет пороги:
 
 - domain: `internal/notification`, `internal/worker`, `internal/webhook`, `internal/secretbox`, `internal/template` - не ниже 80%;
