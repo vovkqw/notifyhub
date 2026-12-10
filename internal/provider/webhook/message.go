@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	webhookguard "github.com/vovkqw/notifyhub/internal/webhook"
 )
 
 const (
@@ -56,14 +58,17 @@ type Sender interface {
 
 // Config - настройки HTTP-отправителя.
 type Config struct {
-	Timeout   time.Duration     // 0 - 10s по умолчанию, отрицательное значение недопустимо
-	Logger    *slog.Logger      // nil - логи отключены
-	Transport http.RoundTripper // nil - http.DefaultTransport
+	Timeout      time.Duration         // 0 - 10s по умолчанию, отрицательное значение недопустимо
+	Logger       *slog.Logger          // nil - логи отключены
+	Transport    http.RoundTripper     // nil - транспорт с SSRF-защитой
+	AllowPrivate bool                  // true - разрешает частные и локальные адреса
+	Resolver     webhookguard.Resolver // nil - системный резолвер
 }
 
 // HTTPSender отправляет webhook-сообщения по HTTP.
 type HTTPSender struct {
 	client *http.Client
 	logger *slog.Logger
+	guard  *webhookguard.Guard
 	now    func() time.Time
 }

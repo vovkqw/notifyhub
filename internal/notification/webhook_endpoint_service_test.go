@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/vovkqw/notifyhub/internal/secretbox"
+	webhookguard "github.com/vovkqw/notifyhub/internal/webhook"
 )
 
 type fakeWebhookEndpointRepository struct {
@@ -224,6 +226,84 @@ func TestWebhookEndpointServiceCreateInvalidURL(t *testing.T) {
 	}
 }
 
+func TestWebhookEndpointServiceCreateBlockedAddress(t *testing.T) {
+	targets := []string{
+		"http://127.0.0.1/hooks",
+		"https://[::1]/hooks",
+		"http://10.1.2.3/hooks",
+		"http://169.254.169.254/latest/meta-data",
+	}
+
+	for _, target := range targets {
+		t.Run(target, func(t *testing.T) {
+			repo := &fakeWebhookEndpointRepository{}
+			service := newTestWebhookEndpointService(t, repo)
+
+			result, err := service.Create(context.Background(), target)
+			if !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("Create() error = %v, want %v", err, ErrInvalidArgument)
+			}
+			if !errors.Is(err, webhookguard.ErrBlockedAddress) {
+				t.Fatalf("Create() error = %v, want %v", err, webhookguard.ErrBlockedAddress)
+			}
+			if result.Secret != "" {
+				t.Errorf("secret = %q, want empty", result.Secret)
+			}
+			if result.Endpoint.ID != uuid.Nil {
+				t.Errorf("endpoint ID = %s, want nil", result.Endpoint.ID)
+			}
+			if repo.createCalls != 0 {
+				t.Errorf("repo Create calls = %d, want 0", repo.createCalls)
+			}
+		})
+	}
+}
+
+func TestWebhookEndpointServiceCreateHostnameWithoutDNS(t *testing.T) {
+	repo := &fakeWebhookEndpointRepository{}
+	service := newTestWebhookEndpointService(t, repo)
+
+	const target = "https://webhooks.invalid/hooks"
+	result, err := service.Create(context.Background(), target)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if result.Endpoint.URL != target {
+		t.Errorf("endpoint URL = %q, want %q", result.Endpoint.URL, target)
+	}
+	if repo.createCalls != 1 {
+		t.Errorf("repo Create calls = %d, want 1", repo.createCalls)
+	}
+}
+
+func TestWebhookEndpointServiceWithAllowPrivateGuard(t *testing.T) {
+	repo := &fakeWebhookEndpointRepository{}
+	guard := webhookguard.NewGuard(true, nil, slog.New(slog.DiscardHandler))
+	service, err := NewWebhookEndpointService(
+		repo,
+		webhookEndpointTestKey(),
+		WithWebhookGuard(guard),
+	)
+	if err != nil {
+		t.Fatalf("NewWebhookEndpointService() error = %v", err)
+	}
+	if service.guard != guard {
+		t.Fatal("service guard differs from option argument")
+	}
+
+	const target = "http://127.0.0.1:8081/hooks"
+	result, err := service.Create(context.Background(), target)
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if result.Endpoint.URL != target {
+		t.Errorf("endpoint URL = %q, want %q", result.Endpoint.URL, target)
+	}
+	if repo.createCalls != 1 {
+		t.Errorf("repo Create calls = %d, want 1", repo.createCalls)
+	}
+}
+
 func TestWebhookEndpointServiceCreateRandomFailure(t *testing.T) {
 	repo := &fakeWebhookEndpointRepository{}
 	service := newTestWebhookEndpointService(t, repo)
@@ -314,6 +394,9 @@ func TestNewWebhookEndpointService(t *testing.T) {
 		}
 		if service.random != rand.Reader {
 			t.Error("service random reader is not crypto/rand.Reader")
+		}
+		if service.guard == nil {
+			t.Error("service guard is nil")
 		}
 	})
 }

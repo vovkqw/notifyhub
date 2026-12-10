@@ -25,6 +25,7 @@ import (
 	"github.com/vovkqw/notifyhub/internal/storage/postgres"
 	"github.com/vovkqw/notifyhub/internal/store"
 	"github.com/vovkqw/notifyhub/internal/version"
+	webhookguard "github.com/vovkqw/notifyhub/internal/webhook"
 )
 
 func main() {
@@ -63,9 +64,11 @@ func run() error {
 	)
 
 	webhookEndpointRepository := postgres.NewWebhookEndpointRepository(notificationStore)
+	webhookGuard := webhookguard.NewGuard(cfg.WebhookAllowPrivate, nil, logger)
 	webhookEndpointService, err := notification.NewWebhookEndpointService(
 		webhookEndpointRepository,
 		cfg.WebhookSecretKey,
+		notification.WithWebhookGuard(webhookGuard),
 	)
 	if err != nil {
 		_ = lis.Close()

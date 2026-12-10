@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+
+	webhookguard "github.com/vovkqw/notifyhub/internal/webhook"
 )
 
 // Class - класс ошибки отправки.
@@ -84,6 +86,9 @@ func ClassifyError(err error) Class {
 		return providerErr.Class
 	}
 	if errors.Is(err, ErrInvalidMessage) || errors.Is(err, ErrRedirect) {
+		return Permanent
+	}
+	if errors.Is(err, webhookguard.ErrBlockedAddress) {
 		return Permanent
 	}
 

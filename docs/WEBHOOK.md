@@ -21,8 +21,21 @@ Timestamp принимается только в окне ±5 минут. `X-Not
 - Тело ответа читается не более 64 КиБ и всегда закрывается.
 - Текст ошибки в `ProviderError.Message` обрезается до 1 КиБ.
 - Редиректы: не более 3, только same-host и только с сохранением POST (307/308). Cross-host или смена метода считаются ошибкой `ErrRedirect`; v1 не следует за такими редиректами.
-- `Transport` можно заменить на SSRF-safe dialer этапа 16.
 - Секрет, подпись и тело не попадают в логи; логируются `endpoint_id`, `notification_id`, `message_id`, `attempt`, `provider_status`, `duration_ms`.
+
+## SSRF-защита
+
+`internal/webhook` проверяет URL без DNS-запросов, блокирует literal-адреса из private/loopback/link-local/metadata диапазонов и запрещает userinfo. `CreateWebhookEndpoint` возвращает `400 INVALID_ARGUMENT` для такого URL.
+
+При отправке safe dialer резолвит хост заново на каждом соединении, фильтрует все полученные IP по CIDR и передаёт dialer-у только разрешённый IP. Поэтому DNS rebinding после проверки не проходит. IPv4-mapped IPv6 (`::ffff:127.0.0.1` и подобные) проверяется как IPv4.
+
+`http.Transport` создаётся без прокси (`Proxy: nil`), не наследует `http.DefaultTransport` и использует `DialContext` guard-а. Каждый redirect проходит тот же dialer; cross-host redirect запрещён на уровне provider.
+
+Заблокированные IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.0.0.0/24`, `192.0.2.0/24`, `192.168.0.0/16`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, `224.0.0.0/4`, `240.0.0.0/4`.
+
+Заблокированные IPv6: `::/128`, `::1/128`, `::ffff:0:0/96`, `64:ff9b::/96`, `100::/64`, `2001:db8::/32`, `fc00::/7`, `fe80::/10`, `ff00::/8`.
+
+`WEBHOOK_ALLOW_PRIVATE=true` разрешает такие адреса только при `APP_ENV=dev`; при старте пишется warning. Это режим для локального receiver и demo, не для production. Ошибка `ErrBlockedAddress` классифицируется как permanent.
 
 ## Классификация ответов
 
@@ -59,7 +72,7 @@ go run ./tools/webhook-receiver
 WEBHOOK_RECEIVER_SECRET=<secret> docker compose --env-file .env -f deploy/docker-compose.yml --profile demo up -d webhook-receiver
 ```
 
-Приёмник доступен на `http://localhost:8090`, внутри Compose - на `http://webhook-receiver:8088`. В dev для endpoint на этот адрес нужен `WEBHOOK_ALLOW_PRIVATE=true` после этапа SSRF.
+Приёмник доступен на `http://localhost:8090`, внутри Compose - на `http://webhook-receiver:8088`. В dev для endpoint на этот адрес нужен `WEBHOOK_ALLOW_PRIVATE=true`.
 
 ## Проверки
 

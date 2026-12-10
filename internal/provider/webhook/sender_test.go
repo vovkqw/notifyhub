@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	webhookguard "github.com/vovkqw/notifyhub/internal/webhook"
 )
 
 type capturedRequest struct {
@@ -48,6 +50,7 @@ func testMessage(target string) WebhookMessage {
 func newTestSender(t *testing.T, cfg Config) *HTTPSender {
 	t.Helper()
 
+	cfg.AllowPrivate = true
 	sender, err := NewSender(cfg)
 	if err != nil {
 		t.Fatalf("NewSender() error = %v", err)
@@ -103,6 +106,27 @@ func assertLogsSafe(t *testing.T, logs string, message WebhookMessage, signature
 			t.Fatalf("logs contain sensitive value %q:\n%s", value, logs)
 		}
 	}
+}
+
+// deliveryLogRecords декодирует записи доставки, пропуская предупреждение guard.
+func deliveryLogRecords(t *testing.T, logs string) []map[string]any {
+	t.Helper()
+
+	var records []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(logs), "\n") {
+		if line == "" {
+			continue
+		}
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("decode log record: %v\n%s", err, line)
+		}
+		if record["msg"] == "webhook guard: private addresses are allowed" {
+			continue
+		}
+		records = append(records, record)
+	}
+	return records
 }
 
 func TestSendSuccess(t *testing.T) {
@@ -195,15 +219,11 @@ func TestSendSuccess(t *testing.T) {
 				}
 			}
 
-			lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
-			if len(lines) != 2 {
-				t.Fatalf("log records = %d, want 2:\n%s", len(lines), logs.String())
+			records := deliveryLogRecords(t, logs.String())
+			if len(records) != 2 {
+				t.Fatalf("log records = %d, want 2:\n%s", len(records), logs.String())
 			}
-			for _, line := range lines {
-				var record map[string]any
-				if err := json.Unmarshal([]byte(line), &record); err != nil {
-					t.Fatalf("decode log record: %v\n%s", err, line)
-				}
+			for _, record := range records {
 				if record["endpoint_id"] != message.EndpointID.String() {
 					t.Fatalf("log endpoint_id = %v", record["endpoint_id"])
 				}
@@ -220,7 +240,7 @@ func TestSendSuccess(t *testing.T) {
 					t.Fatalf("log provider_status = %v", record["provider_status"])
 				}
 				if _, ok := record["error"]; ok {
-					t.Fatalf("success log contains error field: %s", line)
+					t.Fatalf("success log contains error field: %v", record)
 				}
 			}
 			assertLogsSafe(t, logs.String(), message, got[0].header.Get(HeaderSignature))
@@ -656,6 +676,79 @@ func TestSendInvalidMessage(t *testing.T) {
 	}
 }
 
+func TestSendBlockedAddressDefault(t *testing.T) {
+	targets := []string{
+		"http://127.0.0.1/hook",
+		"http://10.1.2.3/hook",
+		"http://169.254.169.254/latest/meta-data",
+		"https://[::1]/hook",
+	}
+
+	for _, target := range targets {
+		t.Run(target, func(t *testing.T) {
+			sender, err := NewSender(Config{Timeout: time.Second})
+			if err != nil {
+				t.Fatalf("NewSender() error = %v", err)
+			}
+
+			result, err := sender.Send(context.Background(), testMessage(target))
+			if result.ProviderStatus != 0 {
+				t.Fatalf("ProviderStatus = %d, want 0", result.ProviderStatus)
+			}
+			providerErr := requireProviderError(t, err)
+			if providerErr.Class != Permanent {
+				t.Fatalf("Class = %v, want Permanent", providerErr.Class)
+			}
+			if !errors.Is(err, webhookguard.ErrBlockedAddress) {
+				t.Fatalf("Send() error = %v, want %v", err, webhookguard.ErrBlockedAddress)
+			}
+		})
+	}
+}
+
+func TestSendBlockedAddressAllowPrivate(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	sender, err := NewSender(Config{Timeout: time.Second, AllowPrivate: true})
+	if err != nil {
+		t.Fatalf("NewSender() error = %v", err)
+	}
+
+	result, err := sender.Send(context.Background(), testMessage(server.URL))
+	if err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+	if result.ProviderStatus != http.StatusOK {
+		t.Fatalf("ProviderStatus = %d, want %d", result.ProviderStatus, http.StatusOK)
+	}
+}
+
+func TestSendCustomTransportValidatesURL(t *testing.T) {
+	var called atomic.Bool
+	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		called.Store(true)
+		return nil, errors.New("unexpected request")
+	})
+	sender, err := NewSender(Config{Timeout: time.Second, Transport: transport})
+	if err != nil {
+		t.Fatalf("NewSender() error = %v", err)
+	}
+	if _, ok := sender.client.Transport.(roundTripFunc); !ok {
+		t.Fatal("custom transport was not preserved")
+	}
+
+	_, err = sender.Send(context.Background(), testMessage("http://127.0.0.1/hook"))
+	if !errors.Is(err, webhookguard.ErrBlockedAddress) {
+		t.Fatalf("Send() error = %v, want %v", err, webhookguard.ErrBlockedAddress)
+	}
+	if called.Load() {
+		t.Fatal("transport was called for blocked URL")
+	}
+}
+
 func TestSendErrorLogsRedacted(t *testing.T) {
 	var signatureMu sync.Mutex
 	var signature string
@@ -682,14 +775,11 @@ func TestSendErrorLogsRedacted(t *testing.T) {
 		t.Fatalf("Class = %v, want Transient", providerErr.Class)
 	}
 
-	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
-	if len(lines) != 1 {
-		t.Fatalf("log records = %d, want 1:\n%s", len(lines), logs.String())
+	records := deliveryLogRecords(t, logs.String())
+	if len(records) != 1 {
+		t.Fatalf("log records = %d, want 1:\n%s", len(records), logs.String())
 	}
-	var record map[string]any
-	if err := json.Unmarshal([]byte(lines[0]), &record); err != nil {
-		t.Fatalf("decode log record: %v\n%s", err, lines[0])
-	}
+	record := records[0]
 	if record["provider_status"] != float64(http.StatusServiceUnavailable) {
 		t.Fatalf("log provider_status = %v", record["provider_status"])
 	}
@@ -718,6 +808,12 @@ func TestNewSenderConfig(t *testing.T) {
 	}
 	if sender.now == nil {
 		t.Fatal("now is nil")
+	}
+	if sender.guard == nil {
+		t.Fatal("guard is nil")
+	}
+	if sender.client.Transport == nil {
+		t.Fatal("default transport is nil")
 	}
 
 	if _, err := NewSender(Config{Timeout: -time.Second}); err == nil {

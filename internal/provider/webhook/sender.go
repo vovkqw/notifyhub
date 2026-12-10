@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	webhookguard "github.com/vovkqw/notifyhub/internal/webhook"
 )
 
 // NewSender проверяет конфигурацию и создаёт HTTP-отправителя.
@@ -31,12 +33,19 @@ func NewSender(cfg Config) (*HTTPSender, error) {
 		logger = slog.New(slog.DiscardHandler)
 	}
 
+	guard := webhookguard.NewGuard(cfg.AllowPrivate, cfg.Resolver, logger)
+	transport := cfg.Transport
+	if transport == nil {
+		transport = guard.Transport()
+	}
+
 	sender := &HTTPSender{
 		client: &http.Client{
 			Timeout:   timeout,
-			Transport: cfg.Transport,
+			Transport: transport,
 		},
 		logger: logger,
+		guard:  guard,
 		now:    time.Now,
 	}
 	sender.client.CheckRedirect = sender.checkRedirect
@@ -47,7 +56,7 @@ func NewSender(cfg Config) (*HTTPSender, error) {
 func (s *HTTPSender) Send(ctx context.Context, message WebhookMessage) (Result, error) {
 	started := time.Now()
 
-	if err := validateMessage(message); err != nil {
+	if err := validateMessage(message, s.guard); err != nil {
 		result := Result{Duration: time.Since(started)}
 		sendErr := &ProviderError{Class: Permanent, Message: safeErrorText(err), Cause: err}
 		s.log(ctx, message, result, sendErr, "")
@@ -127,7 +136,7 @@ func (s *HTTPSender) Send(ctx context.Context, message WebhookMessage) (Result, 
 }
 
 // validateMessage проверяет URL, секрет, ID сообщения и тело.
-func validateMessage(message WebhookMessage) error {
+func validateMessage(message WebhookMessage, guard *webhookguard.Guard) error {
 	parsed, err := url.Parse(message.URL)
 	if err != nil {
 		return fmt.Errorf("%w: invalid URL: %v", ErrInvalidMessage, err)
@@ -150,6 +159,9 @@ func validateMessage(message WebhookMessage) error {
 	}
 	if len(message.Body) == 0 {
 		return fmt.Errorf("%w: body is empty", ErrInvalidMessage)
+	}
+	if err := guard.ValidateURL(message.URL); err != nil {
+		return err
 	}
 	return nil
 }
